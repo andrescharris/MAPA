@@ -2,6 +2,8 @@
 MAPA (Python version of the MATLAB GUI MAPA_2024_1)
 Step 1: read the JRES data set, tilt, symmetrize, projections and mean JRES plot.
 Step 2: View panel (zoom / pan, 2D and 1D) and contour levels with the mouse wheel (as COCOA-POD).
+Step 3: Peak picking panel: peaks of every p-JRES (threshold), reference = spectrum with the
+        most peaks (reference_Callback), tolerance per peak.
 
 Same logic as MAPA_2024_1.m (load_JRES_Callback) and its functions
 nmrRead2D.m, jres_tilt.m, jresSymmetrize.m and findClosest.m.
@@ -15,10 +17,12 @@ import sys
 import numpy as np
 import pyqtgraph as pg
 import contourpy
+from scipy.signal import find_peaks
 from PyQt6.QtCore import Qt, QRectF
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QComboBox, QLabel, QFileDialog, QMessageBox, QGraphicsRectItem,
+    QLineEdit, QSplitter, QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView,
 )
 
 pg.setConfigOption("background", "w")
@@ -31,6 +35,13 @@ RESOLUTION_TOLERANCE = 0.0004    # F1 and F2 resolutions differ (ppm): ask to in
 F1_LIMIT = 0.025                 # YLim of the 2D plot (ppm)
 MEAN_GRAY = (128, 128, 128)      # 'Color', [0.5 0.5 0.5]
 BOX_WIDTH = 1
+
+# -------- Peak picking (reference_Callback) --------
+DEFAULT_THRESHOLD = 2.0          # "noise" box: HeightFilter of mspeaks (p-JRES normalised to 100);
+                                 # the baseline noise of the projections is about 1
+DEFAULT_TOLERANCE = 3            # 'Tolerance' box: points in F2 around each reference peak
+REFERENCE_PEN = dict(color=(0, 0, 255), width=1, style=Qt.PenStyle.DashLine)   # blue '--'
+PEAK_COLOR = (200, 0, 255)       # [0.785 0 1] circles on the reference peaks
 
 # jresSymmetrize.m, odd number of F1 points: the centre row (J = 0) is replaced by
 # the row just before it, s(n1half, :). Probably it should be s(n1half + 1, :).
@@ -248,6 +259,23 @@ def prepare_dataset(f1, f2, cube, interpolate):
     }
 
 
+def pick_peaks(f2, intensity, threshold):
+    """Peaks of one p-JRES higher than threshold (mspeaks ... 'HeightFilter', noise).
+    Returns the indices in f2, in the order of f2 (as mspeaks).
+    Note: mspeaks also smooths the spectrum (wavelet denoising) and joins peaks that are
+    split in two (over-segmentation filter); here the peaks are the local maxima above the
+    threshold, which is the same for clean p-JRES projections but can add tiny noise peaks."""
+    y = np.nan_to_num(np.asarray(intensity, dtype=float))     # NaN of the interpolated tilt
+    index, _ = find_peaks(y, height=threshold)
+    return index[np.argsort(np.asarray(f2)[index], kind="stable")]
+
+
+def peaks_per_spectrum(f2, proj, threshold):
+    """Peak picking of every projection. Returns the list of indices and the counts."""
+    peaks = [pick_peaks(f2, spectrum, threshold) for spectrum in proj]
+    return peaks, np.array([len(p) for p in peaks])
+
+
 def mean_contour_levels(f2, f1, z):
     """Contour lines of the mean JRES, as COCOA-POD: log-spaced levels (x1.3) from about the
     baseline (80th percentile) up to the maximum. Computed once; the mouse wheel then only
@@ -316,8 +344,30 @@ class MainWindow(QMainWindow):
         vb.invertY(True)                                                    # YDir reverse
         self.jres_plot.getPlotItem().getAxis("left").enableAutoSIPrefix(False)   # ppm, not x0.001
         self.jres_plot.setXLink(self.proj_plot)
-        layout.addWidget(self.proj_plot, 1)
-        layout.addWidget(self.jres_plot, 1)
+        plots = QWidget()
+        plots_layout = QVBoxLayout(plots)
+        plots_layout.setContentsMargins(0, 0, 0, 0)
+        plots_layout.addWidget(self.proj_plot, 1)
+        plots_layout.addWidget(self.jres_plot, 1)
+
+        # Peak table of the reference (as peak_table in MATLAB): shown after the peak picking
+        self.peak_table = QTableWidget(0, 3)
+        self.peak_table.setHorizontalHeaderLabels(["δ (ppm)", "Intensity", "Tolerance"])
+        self.peak_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.peak_table.verticalHeader().setVisible(False)
+        self.peak_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.peak_table.setToolTip("Peaks of the reference spectrum.\n"
+                                   "Double click a Tolerance to change it for that peak (points in F2).")
+        self.peak_table.itemChanged.connect(self.tolerance_edited)
+        self.peak_table.setMinimumWidth(250)
+        self.peak_table.hide()
+
+        self.splitter = splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(plots)
+        splitter.addWidget(self.peak_table)
+        splitter.setStretchFactor(0, 5)
+        splitter.setStretchFactor(1, 1)
+        layout.addWidget(splitter, 1)
 
         # 2D mouse: wheel = contour levels (as COCOA-POD), drag = pan / zoom (View panel)
         vb.wheelEvent = self.wheelEvent
@@ -394,6 +444,42 @@ class MainWindow(QMainWindow):
             row_3.addWidget(b)
         row_3.addStretch(1)
         controls.addWidget(view_box, 3)
+
+        # Peak picking (third panel): reference_Callback of MATLAB
+        pick_box = QGroupBox("Peak picking")
+        pick_box.setStyleSheet(group_style)
+        pick_layout = QVBoxLayout(pick_box)
+        pick_row_1, pick_row_2 = QHBoxLayout(), QHBoxLayout()
+        pick_layout.addLayout(pick_row_1)
+        pick_layout.addLayout(pick_row_2)
+
+        pick_row_1.addWidget(QLabel("Threshold"))
+        self.threshold_box = QLineEdit(f"{DEFAULT_THRESHOLD:g}")
+        self.threshold_box.setMaximumWidth(55)
+        self.threshold_box.setToolTip("Peaks higher than this value in each p-JRES (normalised to 100).\n"
+                                      "Enter = peak picking.")
+        self.threshold_box.returnPressed.connect(self.run_peak_picking)
+        pick_row_1.addWidget(self.threshold_box)
+        pick_row_1.addWidget(QLabel("Tolerance"))
+        self.tolerance_box = QLineEdit(str(DEFAULT_TOLERANCE))
+        self.tolerance_box.setMaximumWidth(45)
+        self.tolerance_box.setToolTip("Points in F2 around each reference peak (whole number).\n"
+                                      "Enter = same tolerance for all the peaks of the table.")
+        self.tolerance_box.returnPressed.connect(self.apply_tolerance_to_all)
+        pick_row_1.addWidget(self.tolerance_box)
+        self.pick_button = QPushButton("Peak picking")
+        self.pick_button.setToolTip("Peaks of every p-JRES; the spectrum with the most peaks\n"
+                                    "is the reference (you can choose another one below).")
+        self.pick_button.clicked.connect(self.run_peak_picking)
+        pick_row_1.addWidget(self.pick_button)
+
+        pick_row_2.addWidget(QLabel("Reference"))
+        self.reference_combo = QComboBox()
+        self.reference_combo.setToolTip("Spectra and their number of peaks.\n"
+                                        "The one with the most peaks is chosen; pick another to change it.")
+        self.reference_combo.activated.connect(self.reference_chosen)
+        pick_row_2.addWidget(self.reference_combo, 1)
+        controls.addWidget(pick_box, 3)
         controls.addStretch(1)
 
         self.set_pan_mode()
@@ -456,6 +542,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+        self.reset_peak_picking()
         self.draw_projections()
         self.draw_mean_jres()
         self.reset_view()
@@ -467,16 +554,148 @@ class MainWindow(QMainWindow):
 
     # ---------------- PLOTS ----------------
     def draw_projections(self):
-        """(B) p-JRES: projection of every tilted spectrum, normalised to 100."""
+        """(B) p-JRES: projection of every tilted spectrum, normalised to 100.
+        After the peak picking (as MATLAB): the reference dashed blue on top, with
+        purple circles on its peaks."""
         plot = self.proj_plot
         plot.clear()
         f2, proj = self.data["f2"], self.data["proj"]
         n = len(proj)
+        ref = self.reference
         for i, spectrum in enumerate(proj):
-            plot.plot(f2, spectrum, pen=pg.mkPen(pg.intColor(i, hues=max(n, 7)), width=1),
-                      connect="finite")
+            if i != ref:
+                plot.plot(f2, spectrum, pen=pg.mkPen(pg.intColor(i, hues=max(n, 7)), width=1),
+                          connect="finite")
+        if ref is not None:
+            plot.plot(f2, proj[ref], pen=pg.mkPen(**REFERENCE_PEN), connect="finite")
+            peaks = self.peaks[ref]
+            plot.addItem(pg.ScatterPlotItem(
+                f2[peaks], proj[ref][peaks], symbol="o", size=10,
+                pen=pg.mkPen(PEAK_COLOR, width=2), brush=pg.mkBrush(None)))
         plot.setAutoVisible(y=True)          # y range follows the visible ppm window
         plot.enableAutoRange(axis="y")
+
+    # ---------------- PEAK PICKING (reference_Callback) ----------------
+    def reset_peak_picking(self):
+        """New data: forget peaks, reference and table."""
+        self.peaks, self.peak_counts, self.reference = None, None, None
+        self.tolerances = None
+        self.reference_combo.clear()
+        self.peak_table.setRowCount(0)
+        self.peak_table.hide()
+
+    def read_number(self, box, default, low, high, name, whole=False):
+        """Value of a box. Empty -> default (written in the box). Outside [low, high] -> None."""
+        text = box.text().strip().replace(",", ".")
+        if not text:
+            box.setText(f"{default:g}")
+            return default
+        try:
+            value = float(text)
+            if whole:
+                if value != int(value):
+                    raise ValueError
+                value = int(value)
+        except ValueError:
+            QMessageBox.warning(self, name, f"{name} must be a {'whole ' if whole else ''}number")
+            return None
+        if not low <= value <= high:
+            QMessageBox.warning(self, name, f"{name} must be between {low:g} and {high:g}")
+            return None
+        return value
+
+    def run_peak_picking(self):
+        """Peaks of every p-JRES above the threshold; reference = spectrum with the most
+        peaks (the first one if several have the same number, as MATLAB max)."""
+        if self.data is None:
+            QMessageBox.warning(self, "Peak picking", "Load the JRES spectra first")
+            return
+        threshold = self.read_number(self.threshold_box, DEFAULT_THRESHOLD, 0, 100, "Threshold")
+        tolerance = self.read_number(self.tolerance_box, DEFAULT_TOLERANCE, 0, 1000,
+                                     "Tolerance", whole=True)
+        if threshold is None or tolerance is None:
+            return
+        self.peaks, self.peak_counts = peaks_per_spectrum(self.data["f2"], self.data["proj"],
+                                                          threshold)
+        if self.peak_counts.max() == 0:
+            QMessageBox.information(self, "Peak picking",
+                                    f"No peaks above {threshold:g}: try a lower threshold")
+            return
+        self.fill_reference_combo()
+        self.set_reference(int(np.argmax(self.peak_counts)), tolerance)
+
+    def fill_reference_combo(self):
+        best = int(np.argmax(self.peak_counts))
+        self.reference_combo.clear()
+        for i, count in enumerate(self.peak_counts):
+            mark = "  (most peaks)" if i == best else ""
+            self.reference_combo.addItem(f"({i + 1})  {count} peaks{mark}")
+
+    def reference_chosen(self, index):
+        """Another reference chosen in the list (Reference_s in MATLAB)."""
+        if self.peaks is None or index < 0:
+            return
+        tolerance = self.read_number(self.tolerance_box, DEFAULT_TOLERANCE, 0, 1000,
+                                     "Tolerance", whole=True)
+        if tolerance is not None:
+            self.set_reference(index, tolerance)
+
+    def set_reference(self, index, tolerance):
+        self.reference = index
+        self.reference_combo.setCurrentIndex(index)
+        n_peaks = len(self.peaks[index])
+        self.tolerances = np.full(n_peaks, tolerance, dtype=int)   # tolerance_dafualt
+        self.fill_peak_table()
+        self.draw_projections()
+        self.statusBar().showMessage(
+            f"Reference: spectrum {index + 1} with {n_peaks} peaks "
+            f"(most peaks: {self.peak_counts.max()}, fewest: {self.peak_counts.min()})")
+
+    def fill_peak_table(self):
+        """δ, intensity and tolerance of every peak of the reference (peak_table)."""
+        f2, proj = self.data["f2"], self.data["proj"][self.reference]
+        peaks = self.peaks[self.reference]
+        table = self.peak_table
+        table.blockSignals(True)
+        table.setRowCount(len(peaks))
+        for row, (index, tol) in enumerate(zip(peaks, self.tolerances)):
+            for col, text in enumerate((f"{f2[index]:.3f}", f"{proj[index]:.3f}", str(tol))):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col < 2:                                  # only the tolerance is editable
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                table.setItem(row, col, item)
+        table.blockSignals(False)
+        if table.isHidden():
+            table.show()
+            total = sum(self.splitter.sizes())
+            self.splitter.setSizes([total - 270, 270])
+
+    def tolerance_edited(self, item):
+        """Tolerance of one peak changed in the table (peak_table_CellEditCallback)."""
+        if item.column() != 2 or self.tolerances is None:
+            return
+        row = item.row()
+        try:
+            value = float(item.text().replace(",", "."))
+            if value < 0 or value != int(value):
+                raise ValueError
+            self.tolerances[row] = int(value)
+        except ValueError:
+            QMessageBox.warning(self, "Tolerance", "Tolerance must be a whole number (0 or more)")
+        self.peak_table.blockSignals(True)
+        item.setText(str(self.tolerances[row]))          # back to the valid value
+        self.peak_table.blockSignals(False)
+
+    def apply_tolerance_to_all(self):
+        """Enter in the Tolerance box: the same tolerance for all the peaks of the table."""
+        if self.tolerances is None:
+            return
+        tolerance = self.read_number(self.tolerance_box, DEFAULT_TOLERANCE, 0, 1000,
+                                     "Tolerance", whole=True)
+        if tolerance is not None:
+            self.tolerances[:] = tolerance
+            self.fill_peak_table()
 
     def draw_mean_jres(self):
         """(A) 2D JRES: mean (sum) of the tilted spectra, grey contours. All levels are
