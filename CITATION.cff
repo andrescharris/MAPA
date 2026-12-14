@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "MAPA (Python)"
+authors:
+  - family-names: "Charris-Molina"
+    given-names: "Andres"
+version: 0.1.0
+date-released: 2026-12-14
+license: MIT
+repository-code: "https://github.com/andrescharris/MAPA"
+preferred-citation:
+  type: article
+  title: "Multiplet-Assisted Peak Alignment for 1H NMR-Based Metabolomics"
+  authors:
+    - family-names: "Charris-Molina"
+      given-names: "A."
+    - family-names: "Burdisso"
+      given-names: "P."
+    - family-names: "Hoijemberg"
+      given-names: "P. A."
+  journal: "Journal of Proteome Research"
+  volume: 23
+  start: 430
+  end: 448
+  year: 2024
+  doi: "10.1021/acs.jproteome.3c00638"

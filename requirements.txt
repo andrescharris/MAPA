@@ -1,0 +1,7 @@
+numpy
+pandas
+scipy
+contourpy
+pyqtgraph
+PyQt6
+h5py
