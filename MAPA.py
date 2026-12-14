@@ -4,6 +4,8 @@ Step 1: read the JRES data set, tilt, symmetrize, projections and mean JRES plot
 Step 2: View panel (zoom / pan, 2D and 1D) and contour levels with the mouse wheel (as COCOA-POD).
 Step 3: Peak picking panel: peaks of every p-JRES (threshold), reference = spectrum with the
         most peaks (reference_Callback), tolerance per peak.
+Step 4: multiplicity of the F1 trace of every reference peak (hoye_MAPA.m and its functions).
+Step 5: select a peak in the table: its F1 trace, with a check / X on each F1 peak (ax4 in MATLAB).
 
 Same logic as MAPA_2024_1.m (load_JRES_Callback) and its functions
 nmrRead2D.m, jres_tilt.m, jresSymmetrize.m and findClosest.m.
@@ -42,6 +44,10 @@ DEFAULT_THRESHOLD = 2.0          # "noise" box: HeightFilter of mspeaks (p-JRES 
 DEFAULT_TOLERANCE = 3            # 'Tolerance' box: points in F2 around each reference peak
 REFERENCE_PEN = dict(color=(0, 0, 255), width=1, style=Qt.PenStyle.DashLine)   # blue '--'
 PEAK_COLOR = (200, 0, 255)       # [0.785 0 1] circles on the reference peaks
+HOYE_THRESHOLD = 10              # hoye_MAPA(..., 10): F1 trace peaks above 10 % of its maximum
+HOYE_MAX_PEAKS = 16              # permn([0 1], n) has 2^n rows: more F1 peaks -> 'multiplet'
+CHECK_MARK = "\u2714"            # char(10004)
+TRACE_BLUE = (0, 0, 255)         # F1 trace of the reference, 'Color', [0 0 1]
 
 # jresSymmetrize.m, odd number of F1 points: the centre row (J = 0) is replaced by
 # the row just before it, s(n1half, :). Probably it should be s(n1half + 1, :).
@@ -270,6 +276,138 @@ def pick_peaks(f2, intensity, threshold):
     return index[np.argsort(np.asarray(f2)[index], kind="stable")]
 
 
+# ---------------- Multiplicity of the F1 trace (hoye_MAPA.m) ----------------
+def local_peaks(x, y, height):
+    """mspeaks(x, y, 'HeightFilter', height) -> [position, height] rows, in the order of x.
+    Local maxima above the height (mspeaks also smooths first, see pick_peaks)."""
+    x = np.asarray(x, dtype=float)
+    y = np.nan_to_num(np.asarray(y, dtype=float))
+    index, _ = find_peaks(y, height=height)
+    index = index[np.argsort(x[index], kind="stable")]
+    return np.column_stack([x[index], y[index]])
+
+
+def test_trace_jres(f2, f1, spectrum, peak, peak_f1):
+    """test_trace_jres.m: at the F1 row of an F1-trace peak, the F2 maxima of a +-40 point
+    region; returns |peak - closest value|. As MATLAB, the closest value is searched in
+    the whole mspeaks matrix (positions AND heights: findClosest(peak, peaks_check))."""
+    index_f2 = int(find_closest(peak, f2)[0])
+    region = np.arange(max(index_f2 - 40, 0), min(index_f2 + 41, len(f2)))
+    index_f1 = int(find_closest(peak_f1, f1)[0])
+    peaks_check = local_peaks(f2[region], spectrum[index_f1, region], 0)
+    if len(peaks_check) == 0:
+        return np.inf
+    values = peaks_check.flatten(order="F")          # MATLAB linear indexing (column-major)
+    return abs(peak - values[int(find_closest(peak, values)[0])])
+
+
+def check_multiplet_symmetry(multiplets):
+    """check_multiplet_symmetry.m: rows that are symmetric and start with 1."""
+    nrows, ncols = multiplets.shape
+    keep = []
+    for k in range(nrows):
+        if ncols % 2 == 0:
+            first, second = multiplets[k, :ncols // 2], multiplets[k, ncols // 2:]
+        else:
+            first, second = multiplets[k, :(ncols - 1) // 2], multiplets[k, (ncols - 1) // 2 + 1:]
+        if np.array_equal(first[::-1], second) and multiplets[k, 0] == 1:
+            keep.append(k)
+    return multiplets[keep, :]
+
+
+def get_previous_nonzero_index(y, n):
+    """getPreviousNonZeroIndex.m (1-based n and result; 0 = none)."""
+    ind = n
+    while ind >= 1:
+        ind -= 1
+        if ind >= 1 and y[ind - 1] != 0:
+            return ind
+    return 0
+
+
+def substract_same_j_int(positions, disc, j):
+    """substractSameJInt.m: -1 to the peaks that come from the same J (0.0012 ppm)."""
+    out = disc.copy()
+    for k in range(2, len(positions) + 1):                 # MATLAB k = 2:length(peaks)
+        prev = get_previous_nonzero_index(disc, k)
+        distance = positions[k - 1] - positions[prev - 1]
+        if abs(distance - j) < 0.0012:
+            out[k - 1] -= 1
+    return out
+
+
+def name_multiplet(jlist):
+    """nameMultiplet.m: 's', 'd', 'dd', 'dt', ..., 'm' (> 3 equal J); long name for one letter."""
+    if len(jlist) == 0:
+        s = "s"
+    else:
+        _, his = np.unique(np.asarray(jlist, dtype=float), return_counts=True)
+        if his[his > 3].sum():
+            s = "m"
+        else:
+            s = "".join("dtq"[h - 1] for h in his)
+    return {"s": "singlet", "d": "doublet", "t": "triplet", "q": "quartet",
+            "m": "multiplet"}.get(s, s)
+
+
+def hoye_mapa(f1, f2, peak_f2, trace_f1, spectrum, threshold=HOYE_THRESHOLD):
+    """hoye_MAPA.m: multiplicity of the F1 trace of one peak.
+    Returns jlist (ppm), multiplet name, one_zero_key (1 = the F1 peak is a true 2D maximum
+    at this F2, 0 = not; 5 = no peaks) and the F1 peaks [position, height]."""
+    intensity = np.nan_to_num(np.asarray(trace_f1, dtype=float))
+    max_intensity = intensity.max()
+    threshold = threshold / 100 * max_intensity
+    peaks = local_peaks(f1, intensity, threshold)
+    if len(peaks) == 0:
+        return [0.0], "-", 5, peaks
+    peaks_otp = peaks
+    resolution = abs(f2[0] - f2[1])
+    one_zero_key = np.array([1 if test_trace_jres(f2, f1, spectrum, peak_f2, p) < 2 * resolution
+                             else 0 for p in peaks[:, 0]])
+    if not one_zero_key.any():
+        return [0.0], "-", one_zero_key, peaks_otp
+    peaks = peaks[one_zero_key == 1]
+    n = len(peaks)
+    if n > HOYE_MAX_PEAKS:                        # 2^n combinations: too many for a multiplet
+        return [], "multiplet", one_zero_key, peaks_otp
+
+    disc = np.floor(peaks[:, 1] / peaks[:, 1].min())
+    disc[disc == 0] = 1
+    perms = ((np.arange(2 ** n)[:, None] >> np.arange(n)[::-1]) & 1)      # permn([0 1], n)
+    perm_peaks = np.unique(disc[None, :] + perms, axis=0)
+    total = perm_peaks.sum(axis=1)
+    nj_all = np.log2(total)
+    perm_peaks = perm_peaks[np.floor(nj_all) == nj_all]
+    disc = check_multiplet_symmetry(perm_peaks)
+
+    if np.all(total == 1):
+        return [], name_multiplet([]), one_zero_key, peaks_otp
+    if disc.size == 0:
+        return [], "Multiplet", one_zero_key, peaks_otp
+    # nj = log2(sum(discretizedPeaks)): several candidate rows -> vector -> nj = 10
+    nj = 10 if (disc.shape[0] > 1 and disc.shape[1] > 1) else int(np.log2(disc.sum()))
+    if max(disc.shape) == 1:                      # length(discretizedPeaks) == 1
+        return [], "s", one_zero_key, peaks_otp
+
+    jlist = [0.0] * nj
+    positions = peaks[:, 0]
+    flat = disc.flatten(order="F").astype(float)  # discretizedPeaks(k): linear indexing
+    cur = 1
+    for k in range(2, max(n, 2) + 1):             # npeaks = length(peaks)
+        if flat[k - 1] > 0:
+            currj = positions[k - 1] - positions[0]
+            count = int(flat[k - 1])
+            end = cur + count - 1
+            if end > len(jlist):
+                jlist.extend([0.0] * (end - len(jlist)))
+            jlist[cur - 1:end] = [currj] * count
+            flat = substract_same_j_int(positions, flat, currj)
+            cur += count
+        if cur > nj:
+            break
+    return jlist, name_multiplet(jlist), one_zero_key, peaks_otp
+
+
 def peaks_per_spectrum(f2, proj, threshold):
     """Peak picking of every projection. Returns the list of indices and the counts."""
     peaks = [pick_peaks(f2, spectrum, threshold) for spectrum in proj]
@@ -318,6 +456,9 @@ def boxed_plot(xlabel, ylabel):
         item.getAxis(side).setPen(pg.mkPen("k", width=BOX_WIDTH))
         item.getAxis(side).setTextPen("k")
     item.getAxis("left").setWidth(60)                  # same margin -> 1D and 2D ppm aligned
+    item.getAxis("right").setWidth(10)                 # room so the right border is not cut
+    item.getAxis("top").setHeight(6)
+    item.layout.setContentsMargins(2, 2, 8, 2)         # small margin outside the box
     item.setLabel("bottom", xlabel)
     item.setLabel("left", ylabel)
     item.getViewBox().invertX(True)                    # ppm decreasing to the right
@@ -351,26 +492,41 @@ class MainWindow(QMainWindow):
         plots_layout.addWidget(self.jres_plot, 1)
 
         # Peak table of the reference (as peak_table in MATLAB): shown after the peak picking
-        self.peak_table = QTableWidget(0, 3)
-        self.peak_table.setHorizontalHeaderLabels(["δ (ppm)", "Intensity", "Tolerance"])
+        self.peak_table = QTableWidget(0, 5)
+        self.peak_table.setHorizontalHeaderLabels(
+            ["δ (ppm)", "Intensity", "Mult.", "Test (f1,f2)", "Tolerance"])
         self.peak_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.peak_table.verticalHeader().setVisible(False)
         self.peak_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.peak_table.setToolTip("Peaks of the reference spectrum.\n"
                                    "Double click a Tolerance to change it for that peak (points in F2).")
         self.peak_table.itemChanged.connect(self.tolerance_edited)
-        self.peak_table.setMinimumWidth(250)
-        self.peak_table.hide()
+        self.peak_table.setMinimumWidth(380)
+        self.peak_table.currentCellChanged.connect(lambda row, *a: self.show_trace(row))
+
+        # F1 trace of the peak selected in the table (above the table)
+        self.trace_plot = boxed_plot("F1 (ppm)", "")
+        self.trace_plot.getPlotItem().getViewBox().invertX(False)          # f1 from - to +
+        self.trace_plot.getPlotItem().getAxis("left").setStyle(showValues=False, tickLength=0)
+        self.trace_plot.getPlotItem().getAxis("bottom").enableAutoSIPrefix(False)
+        self.trace_plot.setTitle("F1 trace: select a peak in the table")
+
+        self.side = QSplitter(Qt.Orientation.Vertical)
+        self.side.addWidget(self.trace_plot)
+        self.side.addWidget(self.peak_table)
+        self.side.setStretchFactor(0, 2)
+        self.side.setStretchFactor(1, 3)
+        self.side.hide()
 
         self.splitter = splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(plots)
-        splitter.addWidget(self.peak_table)
+        splitter.addWidget(self.side)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 1)
         layout.addWidget(splitter, 1)
 
         # 2D mouse: wheel = contour levels (as COCOA-POD), drag = pan / zoom (View panel)
-        vb.wheelEvent = self.wheelEvent
+        vb.wheelEvent = self.contour_wheel       # only the 2D plot (not the whole window)
         self.zoom_axis = None      # None = normal, 'x' = horizontal zoom, 'y' = vertical zoom
         self.sel_rect = None       # selection band while dragging
         self._orig_drag = vb.mouseDragEvent
@@ -582,7 +738,8 @@ class MainWindow(QMainWindow):
         self.tolerances = None
         self.reference_combo.clear()
         self.peak_table.setRowCount(0)
-        self.peak_table.hide()
+        self.clear_trace()
+        self.side.hide()
 
     def read_number(self, box, default, low, high, name, whole=False):
         """Value of a box. Empty -> default (written in the box). Outside [low, high] -> None."""
@@ -645,35 +802,104 @@ class MainWindow(QMainWindow):
         self.reference_combo.setCurrentIndex(index)
         n_peaks = len(self.peaks[index])
         self.tolerances = np.full(n_peaks, tolerance, dtype=int)   # tolerance_dafualt
+        self.analyse_multiplets()
         self.fill_peak_table()
         self.draw_projections()
+        self.clear_trace()
         self.statusBar().showMessage(
             f"Reference: spectrum {index + 1} with {n_peaks} peaks "
-            f"(most peaks: {self.peak_counts.max()}, fewest: {self.peak_counts.min()})")
+            f"(most peaks: {self.peak_counts.max()}, fewest: {self.peak_counts.min()})  |  "
+            "select a peak in the table to see its F1 trace")
+
+    def analyse_multiplets(self):
+        """hoye_MAPA on the F1 trace of every reference peak (tilted reference spectrum):
+        multiplicity (mult_analysis) and the f1/f2 test (check_f1_f2), as reference_Callback."""
+        f1, f2 = self.data["f1"], self.data["f2"]
+        spectrum = self.data["tilt"][:, :, self.reference]
+        self.mult_analysis, self.check_f1_f2 = [], []
+        self.jlists, self.cell_checkmax, self.cell_peak_c = [], [], []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for column in self.peaks[self.reference]:
+                jlist, name, key, f1_peaks = hoye_mapa(f1, f2, f2[column], spectrum[:, column],
+                                                       spectrum, HOYE_THRESHOLD)
+                check = "?"
+                if np.ndim(key) and not np.any(np.asarray(key) == 0):
+                    check = CHECK_MARK                       # all F1 peaks are 2D maxima
+                if np.ndim(key) == 0 and key == 5:
+                    check = "No peaks"
+                self.mult_analysis.append(name)
+                self.check_f1_f2.append(check)
+                self.jlists.append(jlist)
+                self.cell_checkmax.append(key)
+                self.cell_peak_c.append(f1_peaks)
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def fill_peak_table(self):
-        """δ, intensity and tolerance of every peak of the reference (peak_table)."""
+        """δ, intensity, multiplicity, f1/f2 test and tolerance of every reference peak."""
         f2, proj = self.data["f2"], self.data["proj"][self.reference]
         peaks = self.peaks[self.reference]
         table = self.peak_table
         table.blockSignals(True)
         table.setRowCount(len(peaks))
         for row, (index, tol) in enumerate(zip(peaks, self.tolerances)):
-            for col, text in enumerate((f"{f2[index]:.3f}", f"{proj[index]:.3f}", str(tol))):
+            texts = (f"{f2[index]:.3f}", f"{proj[index]:.3f}", self.mult_analysis[row],
+                     self.check_f1_f2[row], str(tol))
+            for col, text in enumerate(texts):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if col < 2:                                  # only the tolerance is editable
+                if col == 3 and text == CHECK_MARK:
+                    item.setForeground(pg.mkColor(0, 100, 0))   # dark green, as MATLAB
+                if col < 4:                                  # only the tolerance is editable
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 table.setItem(row, col, item)
+        table.setCurrentCell(-1, -1)
+        table.clearSelection()
         table.blockSignals(False)
-        if table.isHidden():
-            table.show()
+        if self.side.isHidden():
+            self.side.show()
             total = sum(self.splitter.sizes())
-            self.splitter.setSizes([total - 270, 270])
+            self.splitter.setSizes([total - 400, 400])
+
+    # ---------------- F1 TRACE OF THE SELECTED PEAK ----------------
+    def clear_trace(self):
+        self.trace_plot.clear()
+        self.trace_plot.setTitle("F1 trace: select a peak in the table")
+
+    def show_trace(self, row):
+        """F1 trace of the tilted reference at the selected peak (trace_ref, blue), with a
+        green check or a red X on each F1 peak found by hoye_MAPA (cell_checkmax)."""
+        if self.reference is None or row < 0 or row >= len(self.peaks[self.reference]):
+            return
+        f1, f2 = self.data["f1"], self.data["f2"]
+        column = self.peaks[self.reference][row]
+        trace = self.data["tilt"][:, column, self.reference]
+        plot = self.trace_plot
+        plot.clear()
+        plot.plot(f1, trace, pen=pg.mkPen(TRACE_BLUE, width=1), connect="finite")
+
+        key, f1_peaks = self.cell_checkmax[row], self.cell_peak_c[row]
+        keys = np.atleast_1d(key)
+        if len(f1_peaks) and len(keys) == len(f1_peaks):
+            for (x, y), k in zip(f1_peaks, keys):
+                mark = pg.TextItem(CHECK_MARK if k == 1 else "X", anchor=(0.5, 1.0),
+                                   color=(0, 160, 0) if k == 1 else (220, 0, 0))
+                font = mark.textItem.font()
+                font.setPointSize(13)
+                font.setBold(True)
+                mark.setFont(font)
+                mark.setPos(x, y)
+                plot.addItem(mark)
+        plot.setXRange(f1.min(), f1.max(), padding=0)
+        top = float(np.nanmax(trace))                    # float: float32 overflows in pyqtgraph
+        plot.setYRange(min(float(np.nanmin(trace)), 0.0), top * 1.2 if top > 0 else 1.0, padding=0)
+        plot.setTitle(f"F1 trace at {f2[column]:.3f} ppm: {self.mult_analysis[row]} "
+                      f"{self.check_f1_f2[row]}")
 
     def tolerance_edited(self, item):
         """Tolerance of one peak changed in the table (peak_table_CellEditCallback)."""
-        if item.column() != 2 or self.tolerances is None:
+        if item.column() != 4 or self.tolerances is None:
             return
         row = item.row()
         try:
@@ -720,7 +946,7 @@ class MainWindow(QMainWindow):
             if curve is not None:
                 curve.setVisible(bool(level >= self.mean_threshold))
 
-    def wheelEvent(self, ev, axis=None):
+    def contour_wheel(self, ev, axis=None):
         """Mouse wheel on the 2D (as COCOA-POD): up hides the low contour levels,
         down shows more (small peaks)."""
         if not self.mean_contours:            # nothing loaded yet
