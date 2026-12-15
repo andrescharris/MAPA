@@ -742,8 +742,8 @@ def boxed_plot(xlabel, ylabel):
 
 
 class AssignDelegate(QStyledItemDelegate):
-    """Cells keep their status colour when selected; the selected spectrum (column) gets a black
-    frame and the selected cell a thicker one."""
+    """Cells keep their status colour when selected; the selected spectrum (column) and the
+    selected reference peak (row) get a black frame, and the selected cell a thicker one."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -754,14 +754,20 @@ class AssignDelegate(QStyledItemDelegate):
         opt.state &= ~QStyle.StateFlag.State_Selected          # no blue selection colour
         opt.state &= ~QStyle.StateFlag.State_HasFocus
         super().paint(painter, opt, index)
-        if index.column() != self.column:
+        in_column, in_row = index.column() == self.column, index.row() == self.row
+        if not (in_column or in_row):
             return
         painter.save()
-        rect = option.rect.adjusted(1, 0, -1, 0)
         painter.setPen(QPen(QColor(0, 0, 0), 2))
-        painter.drawLine(rect.topLeft(), rect.bottomLeft())       # column frame
-        painter.drawLine(rect.topRight(), rect.bottomRight())
-        if index.row() == self.row:                               # selected cell
+        if in_column:                                             # column frame
+            rect = option.rect.adjusted(1, 0, -1, 0)
+            painter.drawLine(rect.topLeft(), rect.bottomLeft())
+            painter.drawLine(rect.topRight(), rect.bottomRight())
+        if in_row:                                                # row frame
+            rect = option.rect.adjusted(0, 1, 0, -1)
+            painter.drawLine(rect.topLeft(), rect.topRight())
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        if in_column and in_row:                                  # selected cell
             painter.setPen(QPen(QColor(0, 0, 0), 3))
             painter.drawRect(option.rect.adjusted(1, 1, -2, -2))
         painter.restore()
@@ -1404,16 +1410,21 @@ class MainWindow(QMainWindow):
         self.concat_view.select(self.assign_columns()[col], position)
 
     def mark_assign_cell(self, row, col):
-        """Black frame on the selected spectrum (column) and cell; its header in bold."""
+        """Black frame on the selected spectrum (column), reference peak (row) and cell; their
+        headers in bold with a mark."""
         table = self.assign_table
-        old = self.assign_delegate.column
-        for c, bold in ((old, False), (col, True)):
-            header = table.horizontalHeaderItem(c) if c >= 0 else None
-            if header is not None:
+        old_row, old_col = self.assign_delegate.row, self.assign_delegate.column
+        for get, old, new, arrow in ((table.horizontalHeaderItem, old_col, col, "▶ "),
+                                     (table.verticalHeaderItem, old_row, row, "▶ ")):
+            for index, bold in ((old, False), (new, True)):
+                header = get(index) if index >= 0 else None
+                if header is None:
+                    continue
                 font = header.font()
                 font.setBold(bold)
                 header.setFont(font)
-                header.setText(header.text().strip("▶ ") if not bold else "▶ " + header.text())
+                text = header.text().replace(arrow, "")
+                header.setText(arrow + text if bold else text)
         self.assign_delegate.row, self.assign_delegate.column = row, col
         table.viewport().update()
 
