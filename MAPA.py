@@ -5,7 +5,9 @@ Step 2: View panel (zoom / pan, 2D and 1D) and contour levels with the mouse whe
 Step 3: Peak picking panel: peaks of every p-JRES (threshold), reference = spectrum with the
         most peaks (reference_Callback), tolerance per peak.
 Step 4: multiplicity of the F1 trace of every reference peak (hoye_MAPA.m and its functions).
-Step 5: select a peak in the table: its F1 trace, with a check / X on each F1 peak (ax4 in MATLAB).
+Step 5: select a peak in the table: its F1 trace, with a check / X on each F1 peak (ax4 in MATLAB),
+        and a small arrow on that peak in the p-JRES.
+Step 6: tolerance of every reference peak drawn on the p-JRES as |---| (Tolerance_Callback).
 
 Same logic as MAPA_2024_1.m (load_JRES_Callback) and its functions
 nmrRead2D.m, jres_tilt.m, jresSymmetrize.m and findClosest.m.
@@ -21,6 +23,7 @@ import pyqtgraph as pg
 import contourpy
 from scipy.signal import find_peaks
 from PyQt6.QtCore import Qt, QRectF
+from PyQt6.QtGui import QTransform
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QComboBox, QLabel, QFileDialog, QMessageBox, QGraphicsRectItem,
@@ -48,6 +51,8 @@ HOYE_THRESHOLD = 10              # hoye_MAPA(..., 10): F1 trace peaks above 10 %
 HOYE_MAX_PEAKS = 16              # permn([0 1], n) has 2^n rows: more F1 peaks -> 'multiplet'
 CHECK_MARK = "\u2714"            # char(10004)
 TRACE_BLUE = (0, 0, 255)         # F1 trace of the reference, 'Color', [0 0 1]
+ARROW_COLOR = (230, 90, 0)       # small arrow on the selected peak (p-JRES)
+TOLERANCE_TICK = 0.8             # half height of the |  | ends of the tolerance bars (intensity)
 
 # jresSymmetrize.m, odd number of F1 points: the centre row (J = 0) is replaced by
 # the row just before it, s(n1half, :). Probably it should be s(n1half + 1, :).
@@ -471,6 +476,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("MAPA")
         self.data = None
         self.mean_contours = []
+        self.peak_arrow = None
+        self.tolerance_bars = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -715,6 +722,8 @@ class MainWindow(QMainWindow):
         purple circles on its peaks."""
         plot = self.proj_plot
         plot.clear()
+        self.peak_arrow = None                 # removed by clear()
+        self.tolerance_bars = None
         f2, proj = self.data["f2"], self.data["proj"]
         n = len(proj)
         ref = self.reference
@@ -728,8 +737,32 @@ class MainWindow(QMainWindow):
             plot.addItem(pg.ScatterPlotItem(
                 f2[peaks], proj[ref][peaks], symbol="o", size=10,
                 pen=pg.mkPen(PEAK_COLOR, width=2), brush=pg.mkBrush(None)))
+            self.draw_tolerance_bars()
         plot.setAutoVisible(y=True)          # y range follows the visible ppm window
         plot.enableAutoRange(axis="y")
+
+    def draw_tolerance_bars(self):
+        """Tolerance of each reference peak as |---| at the peak height, black (as MATLAB:
+        line from f2(index - tol) to f2(index + tol) and two ends of +-0.8). The peaks of
+        the other spectra that fall inside this bar will be compared with the reference."""
+        if self.tolerance_bars is not None:
+            self.proj_plot.removeItem(self.tolerance_bars)
+            self.tolerance_bars = None
+        if self.reference is None or self.tolerances is None:
+            return
+        f2, proj = self.data["f2"], self.data["proj"][self.reference]
+        xs, ys = [], []
+        for index, tol in zip(self.peaks[self.reference], self.tolerances):
+            x_min = f2[max(index - tol, 0)]
+            x_max = f2[min(index + tol, len(f2) - 1)]
+            y = float(proj[index])
+            xs += [x_min, x_max, x_min, x_min, x_max, x_max]            # pairs of points
+            ys += [y, y, y - TOLERANCE_TICK, y + TOLERANCE_TICK,
+                   y - TOLERANCE_TICK, y + TOLERANCE_TICK]
+        self.tolerance_bars = pg.PlotCurveItem(np.array(xs), np.array(ys), connect="pairs",
+                                               pen=pg.mkPen("k", width=1))
+        self.tolerance_bars.setZValue(15)
+        self.proj_plot.addItem(self.tolerance_bars)
 
     # ---------------- PEAK PICKING (reference_Callback) ----------------
     def reset_peak_picking(self):
@@ -866,6 +899,28 @@ class MainWindow(QMainWindow):
     def clear_trace(self):
         self.trace_plot.clear()
         self.trace_plot.setTitle("F1 trace: select a peak in the table")
+        self.remove_arrow()
+
+    def remove_arrow(self):
+        if self.peak_arrow is not None:
+            for item in self.peak_arrow:
+                self.proj_plot.removeItem(item)
+            self.peak_arrow = None
+
+    def show_arrow(self, x, y):
+        """Small arrow pointing down to the selected peak (p-JRES), just above the highest
+        spectrum at that ppm so no line hides it. Size in pixels: same at any zoom."""
+        self.remove_arrow()
+        arrow = pg.ArrowItem(angle=-90, headLen=12, headWidth=9, tailLen=10, tailWidth=2.5,
+                             pen=pg.mkPen(ARROW_COLOR, width=1), brush=pg.mkBrush(ARROW_COLOR))
+        arrow.setPos(x, y)
+        arrow.setTransform(QTransform.fromTranslate(0, -6))   # 6 px gap above the line
+        arrow.setZValue(30)
+        self.proj_plot.addItem(arrow, ignoreBounds=True)
+        # invisible point above the peak: the automatic y range keeps room for the arrow
+        room = pg.ScatterPlotItem([x], [y * 1.18], size=1, pen=None, brush=pg.mkBrush(0, 0, 0, 0))
+        self.proj_plot.addItem(room)
+        self.peak_arrow = (arrow, room)
 
     def show_trace(self, row):
         """F1 trace of the tilted reference at the selected peak (trace_ref, blue), with a
@@ -896,6 +951,7 @@ class MainWindow(QMainWindow):
         plot.setYRange(min(float(np.nanmin(trace)), 0.0), top * 1.2 if top > 0 else 1.0, padding=0)
         plot.setTitle(f"F1 trace at {f2[column]:.3f} ppm: {self.mult_analysis[row]} "
                       f"{self.check_f1_f2[row]}")
+        self.show_arrow(f2[column], float(np.nanmax(self.data["proj"][:, column])))
 
     def tolerance_edited(self, item):
         """Tolerance of one peak changed in the table (peak_table_CellEditCallback)."""
@@ -912,6 +968,7 @@ class MainWindow(QMainWindow):
         self.peak_table.blockSignals(True)
         item.setText(str(self.tolerances[row]))          # back to the valid value
         self.peak_table.blockSignals(False)
+        self.draw_tolerance_bars()
 
     def apply_tolerance_to_all(self):
         """Enter in the Tolerance box: the same tolerance for all the peaks of the table."""
@@ -922,6 +979,7 @@ class MainWindow(QMainWindow):
         if tolerance is not None:
             self.tolerances[:] = tolerance
             self.fill_peak_table()
+            self.draw_tolerance_bars()
 
     def draw_mean_jres(self):
         """(A) 2D JRES: mean (sum) of the tilted spectra, grey contours. All levels are
