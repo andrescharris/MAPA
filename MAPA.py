@@ -8,6 +8,15 @@ Step 4: multiplicity of the F1 trace of every reference peak (hoye_MAPA.m and it
 Step 5: select a peak in the table: its F1 trace, with a check / X on each F1 peak (ax4 in MATLAB),
         and a small arrow on that peak in the p-JRES.
 Step 6: tolerance of every reference peak drawn on the p-JRES as |---| (Tolerance_Callback).
+Step 7: trace comparison (Approve_trace, correlation only): for every spectrum, the peaks inside
+        the tolerance of each reference peak are compared with it through their 45 degree F1
+        traces (NOT tilted data, Pearson = corr_cov.m).
+Step 8: concatenated F1 traces of the assigned peaks (bitmap jet + 1D), to check the alignment.
+Step 9: everything inside the main window: Display p-JRES / F1 traces, and the assignment table
+        (reference peaks x spectra, delta of the assigned peak, colour = status); double click a
+        cell to change the assigned peak by hand (swapped automatically if already used).
+Step 10: right click a reference peak (assignment or peak table): delete it from every spectrum,
+        the table and the concatenated traces (or restore it).
 
 Same logic as MAPA_2024_1.m (load_JRES_Callback) and its functions
 nmrRead2D.m, jres_tilt.m, jresSymmetrize.m and findClosest.m.
@@ -23,11 +32,13 @@ import pyqtgraph as pg
 import contourpy
 from scipy.signal import find_peaks
 from PyQt6.QtCore import Qt, QRectF
-from PyQt6.QtGui import QTransform
+from PyQt6.QtGui import QTransform, QColor, QBrush, QFont, QPen, QFontMetrics
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QComboBox, QLabel, QFileDialog, QMessageBox, QGraphicsRectItem,
     QLineEdit, QSplitter, QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView,
+    QStackedWidget, QRadioButton, QButtonGroup, QMenu, QStyledItemDelegate, QStyle,
+    QStyleOptionViewItem,
 )
 
 pg.setConfigOption("background", "w")
@@ -53,6 +64,19 @@ CHECK_MARK = "\u2714"            # char(10004)
 TRACE_BLUE = (0, 0, 255)         # F1 trace of the reference, 'Color', [0 0 1]
 ARROW_COLOR = (230, 90, 0)       # small arrow on the selected peak (p-JRES)
 TOLERANCE_TICK = 0.8             # half height of the |  | ends of the tolerance bars (intensity)
+
+# -------- Trace comparison (Approve_trace_Callback) --------
+DEFAULT_CORR_THRESHOLD = 0.8     # 'corr_filter' box: a match needs r >= this value
+CORR_TIE = 0.02                  # r closer than this = "same" correlation -> closest in F2 wins
+LOW_THRESHOLD_FLOOR = 1.5        # lowest intensity threshold when a window has no peak (noise ~1)
+LOW_THRESHOLD_STEP = 0.8         # the threshold is multiplied by this at each step down
+ASSIGN_TABLE_WIDTH = 800         # width of the assignment table (F1 traces view), pixels
+# status of every (spectrum, reference peak), worst one shown in the bitmap
+ST_REF, ST_MATCH, ST_RECOVERED, ST_TIE, ST_NO_PEAK, ST_LOW_CORR, ST_DELETED = range(7)
+STATUS_NAMES = ["reference", "match", "recovered (lower threshold)", "tie (closest in F2)",
+                "no peak (reference position)", "r below threshold", "deleted peak"]
+STATUS_COLORS = [(200, 200, 200), (40, 170, 60), (255, 140, 0), (40, 110, 230),
+                 (240, 210, 0), (220, 30, 30), (130, 80, 170)]
 
 # jresSymmetrize.m, odd number of F1 points: the centre row (J = 0) is replaced by
 # the row just before it, s(n1half, :). Probably it should be s(n1half + 1, :).
@@ -241,11 +265,258 @@ def jres_symmetrize(s, fix_center=FIX_SYMMETRIZE_CENTER):
     return np.concatenate([half, half[::-1]], axis=0)
 
 
+def closest_index(values, axis):
+    """findClosest for a sorted axis (fast): index of the closest point of axis for each value;
+    on a tie the lower index, as MATLAB min."""
+    axis = np.asarray(axis, dtype=float)
+    values = np.atleast_1d(np.asarray(values, dtype=float))
+    descending = axis[0] > axis[-1]
+    a = axis[::-1] if descending else axis
+    pos = np.clip(np.searchsorted(a, values), 1, len(a) - 1)
+    left, right = a[pos - 1], a[pos]
+    index = np.where(np.abs(values - left) <= np.abs(right - values), pos - 1, pos)
+    if descending:      # lower index of the original axis on a tie
+        tie = np.abs(values - left) == np.abs(right - values)
+        index = np.where(tie, pos, index)
+        index = len(a) - 1 - index
+    return index
+
+
 def trace_45(raw_spectrum, f1, f2, delta):
     """45 degree trace of the NOT tilted spectrum (F1 x F2) at the chemical shift delta:
     for each F1 point, the F2 column closest to delta - f1 (MAPA: 'f2_no_tilt_index')."""
-    columns = find_closest(delta - np.asarray(f1), f2)
+    columns = closest_index(delta - np.asarray(f1), f2)
     return raw_spectrum[np.arange(len(f1)), columns]
+
+
+def pearson(a, b):
+    """corr_cov.m: covariance (n - 1) / (std(A) std(B)) = Pearson correlation. NaN if flat."""
+    a = np.nan_to_num(np.asarray(a, dtype=float))
+    b = np.nan_to_num(np.asarray(b, dtype=float))
+    sa, sb = a.std(ddof=1), b.std(ddof=1)
+    if sa == 0 or sb == 0:
+        return np.nan
+    return float(np.sum((a - a.mean()) * (b - b.mean())) / (len(a) - 1) / (sa * sb))
+
+
+def normalised(trace):
+    """trace / max(trace), as MATLAB (the correlation does not change with it)."""
+    top = np.nanmax(trace)
+    return trace / top if top else trace
+
+
+def cell_status(result, s, k):
+    """Status of one (spectrum, reference peak), same priority as compare_traces."""
+    if s == result["reference"]:
+        return ST_REF
+    if result["deleted"][k]:
+        return ST_DELETED
+    if not result["corr"][s, k] >= result["corr_threshold"]:
+        return ST_LOW_CORR
+    if result["no_peak"][s, k]:
+        return ST_NO_PEAK
+    if result["tie"][s, k]:
+        return ST_TIE
+    if result["recovered"][s, k]:
+        return ST_RECOVERED
+    return ST_MATCH
+
+
+def reference_trace(data, result, k):
+    raw = data["raw"][:, :, result["reference"]]
+    return normalised(trace_45(raw, data["f1"], data["f2"], data["f2"][result["ref_peaks"][k]]))
+
+
+def cell_correlation(data, result, s, k, index):
+    """r between the reference trace of peak k and the 45 degree trace of spectrum s at index."""
+    trace = normalised(trace_45(data["raw"][:, :, s], data["f1"], data["f2"], data["f2"][index]))
+    return pearson(reference_trace(data, result, k), trace)
+
+
+def reassign(data, result, s, k, index=None):
+    """Manual change: spectrum s, reference peak k gets the peak at F2 index `index`
+    (None = no peak: the reference position). If that peak was assigned to another reference
+    peak of the same spectrum, the two are swapped (a peak is used only once).
+    Returns the reference peaks that changed."""
+    ref_peaks = result["ref_peaks"]
+
+    def set_cell(kk, idx, no_peak):
+        result["assigned"][s, kk] = idx
+        result["no_peak"][s, kk] = no_peak
+        result["recovered"][s, kk] = False
+        result["tie"][s, kk] = False
+        result["manual"][s, kk] = True
+        result["corr"][s, kk] = cell_correlation(data, result, s, kk, idx)
+        result["status"][s, kk] = cell_status(result, s, kk)
+
+    if index is None:
+        set_cell(k, int(ref_peaks[k]), True)
+        return [k]
+    old_index, old_no_peak = int(result["assigned"][s, k]), bool(result["no_peak"][s, k])
+    changed = [k]
+    for kk in range(len(ref_peaks)):
+        if kk != k and result["assigned"][s, kk] == index and not result["no_peak"][s, kk]:
+            if old_no_peak:                       # k had no peak: kk is left without a peak
+                set_cell(kk, int(ref_peaks[kk]), True)
+            else:                                 # swap
+                set_cell(kk, old_index, False)
+            changed.append(kk)
+    set_cell(k, int(index), False)
+    return changed
+
+
+def candidate_peaks(data, result, s, k, floor=LOW_THRESHOLD_FLOOR):
+    """Peaks of spectrum s that can be chosen by hand for reference peak k: true local maxima
+    of its p-JRES above the floor, within a wide window (4 x tolerance, at least 15 points).
+    Returns [(F2 index, r, reference peak that uses it or None)], closest first."""
+    ref_index, tol = int(result["ref_peaks"][k]), int(result["tolerances"][k])
+    width = max(4 * tol, 15)
+    y = np.nan_to_num(data["proj"][s])
+    maxima, props = find_peaks(y, height=floor)
+    near = maxima[np.abs(maxima - ref_index) <= width]
+    near = near[np.argsort(np.abs(near - ref_index), kind="stable")]
+    users = {int(result["assigned"][s, kk]): kk for kk in range(len(result["ref_peaks"]))
+             if not result["no_peak"][s, kk]}
+    return [(int(i), cell_correlation(data, result, s, k, int(i)), users.get(int(i)))
+            for i in near]
+
+
+def concatenated_traces(data, assigned, order):
+    """45 degree F1 traces (NOT tilted, intensity) of the assigned peak of every reference peak,
+    one after the other in `order` (reference peak numbers): spectra x (n F1 * n peaks)."""
+    f1, f2, raw = data["f1"], data["f2"], data["raw"]
+    n_spectra = assigned.shape[0]
+    out = np.empty((n_spectra, len(f1) * len(order)), dtype=np.float32)
+    for s in range(n_spectra):
+        for position, k in enumerate(order):
+            out[s, position * len(f1):(position + 1) * len(f1)] = trace_45(
+                raw[:, :, s], f1, f2, f2[assigned[s, k]])
+    return out
+
+
+def jet_lut(n=256):
+    """MATLAB jet colormap (dark blue - blue - cyan - yellow - red - dark red), as RGB 0-255."""
+    x = np.linspace(0, 1, n)
+    r = np.clip(1.5 - np.abs(4 * x - 3), 0, 1)
+    g = np.clip(1.5 - np.abs(4 * x - 2), 0, 1)
+    b = np.clip(1.5 - np.abs(4 * x - 1), 0, 1)
+    return (np.column_stack([r, g, b]) * 255).astype(np.ubyte)
+
+
+def compare_traces(data, reference, ref_peaks, tolerances, threshold,
+                   corr_threshold=DEFAULT_CORR_THRESHOLD, corr_tie=CORR_TIE,
+                   floor=LOW_THRESHOLD_FLOOR, step=LOW_THRESHOLD_STEP, skip=(), progress=None):
+    """Trace comparison of every spectrum with the reference (correlation only).
+
+    For each spectrum and each reference peak k (F2 index ref_peaks[k], tolerance tol[k]):
+      1. peaks of the spectrum p-JRES above `threshold` with |index - ref index| <= tol
+         (+-tol points, the same window as the |---| bars);
+      2. none: the threshold goes down (x step) only in that window, until a true local
+         maximum appears or the floor is reached ('recovered');
+      3. 45 degree F1 trace (NOT tilted spectrum) of every candidate, Pearson r with the
+         45 degree F1 trace of the reference peak;
+      4. assignment: highest r first; r within corr_tie of the best -> the closest in F2 wins
+         ('tie'); a spectrum peak already assigned cannot be used again;
+      5. no candidate left: the reference F2 index is used ('no peak'), its trace compared too;
+      6. r below corr_threshold -> 'r below threshold'.
+    Reference peaks in `skip` (deleted by the user) are not compared and use no peak.
+    Returns arrays (spectra x reference peaks): assigned F2 index, r, status, and the flags."""
+    f1, f2, raw, proj = data["f1"], data["f2"], data["raw"], data["proj"]
+    n_spectra, n_peaks = proj.shape[0], len(ref_peaks)
+    ref_peaks = np.asarray(ref_peaks)
+    tolerances = np.asarray(tolerances)
+    shape = (n_spectra, n_peaks)
+    assigned = np.full(shape, -1, dtype=int)
+    corr = np.full(shape, np.nan)
+    status = np.full(shape, ST_MATCH, dtype=int)
+    recovered = np.zeros(shape, dtype=bool)
+    tie = np.zeros(shape, dtype=bool)
+    no_peak = np.zeros(shape, dtype=bool)
+
+    ref_traces = [normalised(trace_45(raw[:, :, reference], f1, f2, f2[i])) for i in ref_peaks]
+    assigned[reference] = ref_peaks
+    corr[reference] = 1.0
+    status[reference] = ST_REF
+
+    for s in range(n_spectra):
+        if s == reference:
+            continue
+        y = np.nan_to_num(proj[s])
+        maxima, props = find_peaks(y, height=-np.inf)        # every true local maximum
+        heights = props["peak_heights"]
+        normal = maxima[heights > threshold]                 # peaks at the normal threshold
+        traces = {}
+
+        def trace_of(index):
+            if index not in traces:
+                traces[index] = normalised(trace_45(raw[:, :, s], f1, f2, f2[index]))
+            return traces[index]
+
+        # candidates of every reference peak: (r, distance, spectrum index, recovered?)
+        pairs = []
+        for k, (ref_index, tol) in enumerate(zip(ref_peaks, tolerances)):
+            if k in skip:
+                continue
+            inside = normal[np.abs(normal - ref_index) <= tol]
+            was_recovered = False
+            if len(inside) == 0:                             # lower the threshold here only
+                in_window = np.abs(maxima - ref_index) <= tol
+                level = threshold * step
+                while level >= floor and len(inside) == 0:
+                    inside = maxima[in_window & (heights > level)]
+                    level *= step
+                was_recovered = len(inside) > 0
+            for index in inside:
+                r = pearson(ref_traces[k], trace_of(index))
+                pairs.append((k, int(index), -np.inf if np.isnan(r) else r,
+                              abs(int(index) - int(ref_index)), was_recovered))
+
+        # greedy assignment: best r first, near-equal r -> closest in F2; no peak used twice
+        used_k, used_index = set(), set()
+        remaining = list(pairs)
+        while remaining:
+            best = max(p[2] for p in remaining)
+            near = [p for p in remaining if p[2] >= best - corr_tie]
+            k, index, r, dist, rec = min(near, key=lambda p: (p[3], -p[2]))
+            rivals = [p for p in remaining if p[0] == k and p[1] != index
+                      and abs(p[2] - r) < corr_tie]
+            assigned[s, k] = index
+            corr[s, k] = r if np.isfinite(r) else np.nan
+            recovered[s, k] = rec
+            tie[s, k] = bool(rivals)
+            used_k.add(k)
+            used_index.add(index)
+            remaining = [p for p in remaining if p[0] not in used_k and p[1] not in used_index]
+
+        # reference peaks with no peak: trace at the reference F2 position of this spectrum
+        for k, ref_index in enumerate(ref_peaks):
+            if k in skip:
+                assigned[s, k] = ref_index
+                continue
+            if assigned[s, k] < 0:
+                assigned[s, k] = ref_index
+                corr[s, k] = pearson(ref_traces[k], trace_of(int(ref_index)))
+                no_peak[s, k] = True
+        if progress:
+            progress(s + 1, n_spectra)
+
+    other = np.arange(n_spectra) != reference
+    status[other] = ST_MATCH                                 # worst status wins (order below)
+    status[recovered] = ST_RECOVERED
+    status[tie] = ST_TIE
+    status[no_peak] = ST_NO_PEAK
+    low = ~(corr >= corr_threshold)                          # NaN counts as low
+    status[low & other[:, None]] = ST_LOW_CORR
+    deleted = np.zeros(n_peaks, dtype=bool)
+    deleted[list(skip)] = True
+    status[:, deleted] = ST_DELETED
+    status[reference] = ST_REF
+    return {"assigned": assigned, "corr": corr, "status": status, "recovered": recovered,
+            "tie": tie, "no_peak": no_peak, "manual": np.zeros(shape, dtype=bool),
+            "deleted": deleted, "skipped": deleted.copy(),
+            "reference": reference,
+            "ref_peaks": ref_peaks.copy(), "tolerances": tolerances.copy(),
+            "corr_threshold": corr_threshold}
 
 
 def prepare_dataset(f1, f2, cube, interpolate):
@@ -470,6 +741,150 @@ def boxed_plot(xlabel, ylabel):
     return plot
 
 
+class AssignDelegate(QStyledItemDelegate):
+    """Cells keep their status colour when selected; the selected spectrum (column) gets a black
+    frame and the selected cell a thicker one."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.row = self.column = -1
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_Selected          # no blue selection colour
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        super().paint(painter, opt, index)
+        if index.column() != self.column:
+            return
+        painter.save()
+        rect = option.rect.adjusted(1, 0, -1, 0)
+        painter.setPen(QPen(QColor(0, 0, 0), 2))
+        painter.drawLine(rect.topLeft(), rect.bottomLeft())       # column frame
+        painter.drawLine(rect.topRight(), rect.bottomRight())
+        if index.row() == self.row:                               # selected cell
+            painter.setPen(QPen(QColor(0, 0, 0), 3))
+            painter.drawRect(option.rect.adjusted(1, 1, -2, -2))
+        painter.restore()
+
+
+class ConcatenatedView(QWidget):
+    """Concatenated F1 traces of the assigned peaks (inside the main window): 1D (all spectra)
+    on top and bitmap (jet, blue = 0) below, same x: point = position * n_F1 + F1 point.
+    Aligned peaks give vertical stripes. on_click(spectrum, position) is called on a click."""
+
+    def __init__(self, on_click=None):
+        super().__init__()
+        self.on_click = on_click
+        self.traces = None
+        self.curves = {}
+        self.selected = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.plot_1d = boxed_plot("", "Intensity")
+        self.plot_1d.getPlotItem().getViewBox().invertX(False)
+        self.plot_map = boxed_plot("Reference peak (ppm): its F1 trace, one after the other "
+                                   "(high ppm on the left)", "Spectrum")
+        vb = self.plot_map.getPlotItem().getViewBox()
+        vb.invertX(False)
+        vb.invertY(True)
+        self.plot_map.setXLink(self.plot_1d)
+        self.image = pg.ImageItem()
+        self.image.setLookupTable(jet_lut())
+        self.plot_map.addItem(self.image)
+        self.row_mark = QGraphicsRectItem()                 # selected spectrum in the bitmap
+        self.row_mark.setPen(pg.mkPen((255, 255, 255), width=2))
+        self.row_mark.setBrush(pg.mkBrush(None))
+        self.row_mark.setZValue(20)
+        self.row_mark.hide()
+        self.plot_map.addItem(self.row_mark)
+        self.plot_map.scene().sigMouseClicked.connect(self.mouse_clicked)
+        layout.addWidget(self.plot_1d, 2)
+        layout.addWidget(self.plot_map, 3)
+        self.info = QLabel()
+        self.info.setWordWrap(True)                 # long text must not widen the window
+        layout.addWidget(self.info)
+
+    def show_traces(self, traces, ref_ppm, n_f1, reference):
+        self.traces, self.n_f1, self.reference = traces, n_f1, reference
+        n_spectra, n_points = traces.shape
+        n_peaks = n_points // n_f1
+        x = np.arange(n_points)
+        self.x = x
+
+        self.plot_1d.clear()
+        self.curves = {}
+        for s in range(n_spectra):
+            if s != reference:
+                self.curves[s] = self.plot_1d.plot(
+                    x, traces[s], pen=pg.mkPen(pg.intColor(s, hues=max(n_spectra, 7)), width=1))
+        self.curves[reference] = self.plot_1d.plot(x, traces[reference],
+                                                   pen=pg.mkPen(**REFERENCE_PEN))
+        self.plot_1d.setAutoVisible(y=True)        # intensity follows the zoomed traces
+        self.plot_1d.enableAutoRange(axis="y")
+
+        # bitmap: blue = 0, red = high (99.5 percentile, so a few huge peaks do not hide the rest)
+        top = float(np.percentile(traces, 99.5))
+        self.levels = (0.0, top if top > 0 else 1.0)
+        self.image.setImage(traces.T, levels=self.levels)
+        self.image.setRect(QRectF(-0.5, 0.5, n_points, n_spectra))
+        self.selected = None
+        self.row_mark.hide()
+
+        # a line between traces, labels with the reference peak (ppm) at the centre
+        for plot in (self.plot_1d, self.plot_map):
+            for k in range(1, n_peaks):
+                line = pg.InfiniteLine(k * n_f1 - 0.5, angle=90,
+                                       pen=pg.mkPen((255, 255, 255) if plot is self.plot_map
+                                                    else (160, 160, 160), width=1,
+                                                    style=Qt.PenStyle.DotLine))
+                plot.addItem(line)
+        step = max(1, int(np.ceil(n_peaks / 14)))
+        ticks = [[(k * n_f1 + n_f1 / 2, f"{ref_ppm[k]:.3f}") for k in range(0, n_peaks, step)],
+                 [(k * n_f1 + n_f1 / 2, f"{ref_ppm[k]:.3f}") for k in range(n_peaks) if k % step]]
+        # (the second level is shown when you zoom in and there is room for every label)
+        for plot in (self.plot_1d, self.plot_map):
+            plot.getPlotItem().getAxis("bottom").setTicks(ticks)
+        self.plot_1d.setXRange(-0.5, n_points - 0.5, padding=0)
+        self.plot_map.setYRange(0.5, n_spectra + 0.5, padding=0)
+        self.info.setText(f"{n_spectra} spectra x {n_peaks} reference peaks x {n_f1} F1 points = "
+                          f"{n_points} points per row  |  reference: spectrum {reference + 1} "
+                          "(dashed blue)  |  colour: 0 (blue) to the 99.5 percentile (red)  |  "
+                          "click the bitmap to select the cell in the table")
+
+    def update_row(self, s):
+        """A spectrum changed by hand: redraw its curve and its bitmap row."""
+        self.curves[s].setData(self.x, self.traces[s])
+        self.image.setImage(self.traces.T, levels=self.levels, autoLevels=False)
+
+    def select(self, s=None, position=None):
+        """Mark the spectrum row (white box, thicker curve) and zoom to a block."""
+        if self.selected is not None and self.selected != self.reference and self.selected in self.curves:
+            self.curves[self.selected].setPen(
+                pg.mkPen(pg.intColor(self.selected, hues=max(len(self.traces), 7)), width=1))
+        self.selected = s
+        if s is not None:
+            if s != self.reference:
+                self.curves[s].setPen(pg.mkPen("k", width=2.5))
+                self.curves[s].setZValue(10)
+            self.row_mark.setRect(QRectF(-0.5, s + 0.5, self.traces.shape[1], 1))
+            self.row_mark.show()
+        if position is not None:
+            n = self.n_f1
+            self.plot_1d.setXRange(position * n - 0.5, (position + 1) * n - 0.5, padding=0.05)
+
+    def mouse_clicked(self, ev):
+        if self.traces is None or self.on_click is None:
+            return
+        vb = self.plot_map.getPlotItem().getViewBox()
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        point = vb.mapSceneToView(ev.scenePos())
+        s = int(round(point.y())) - 1
+        position = int(point.x() + 0.5) // self.n_f1
+        if 0 <= s < self.traces.shape[0] and 0 <= position < self.traces.shape[1] // self.n_f1:
+            self.on_click(s, position)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -478,6 +893,8 @@ class MainWindow(QMainWindow):
         self.mean_contours = []
         self.peak_arrow = None
         self.tolerance_bars = None
+        self.peaks = self.peak_counts = self.reference = self.tolerances = None
+        self.deleted = set()            # reference peaks (numbers k) deleted by the user
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -510,6 +927,9 @@ class MainWindow(QMainWindow):
         self.peak_table.itemChanged.connect(self.tolerance_edited)
         self.peak_table.setMinimumWidth(380)
         self.peak_table.currentCellChanged.connect(lambda row, *a: self.show_trace(row))
+        self.peak_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.peak_table.customContextMenuRequested.connect(
+            lambda pos: self.delete_menu(self.peak_table, pos, from_assign=False))
 
         # F1 trace of the peak selected in the table (above the table)
         self.trace_plot = boxed_plot("F1 (ppm)", "")
@@ -523,13 +943,48 @@ class MainWindow(QMainWindow):
         self.side.addWidget(self.peak_table)
         self.side.setStretchFactor(0, 2)
         self.side.setStretchFactor(1, 3)
-        self.side.hide()
+
+        # F1 traces view (after Compare traces): concatenated traces + assignment table
+        self.concat_view = ConcatenatedView(on_click=self.bitmap_clicked)
+        assign_panel = QWidget()
+        assign_layout = QVBoxLayout(assign_panel)
+        assign_layout.setContentsMargins(0, 0, 0, 0)
+        self.assign_legend = QLabel()
+        self.assign_legend.setWordWrap(True)
+        assign_layout.addWidget(self.assign_legend)
+        self.assign_table = QTableWidget(0, 0)
+        self.assign_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.assign_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.assign_table.setToolTip("Rows: reference peaks. Column 1: reference spectrum; then one "
+                                     "column per spectrum with\nthe δ of its assigned peak (colour = "
+                                     "status). Click: zoom to that trace. Double click:\nchange "
+                                     "the assigned peak (swapped automatically if it is already used).")
+        self.assign_delegate = AssignDelegate(self.assign_table)
+        self.assign_table.setItemDelegate(self.assign_delegate)
+        self.assign_table.cellClicked.connect(self.assign_cell_clicked)
+        self.assign_table.cellDoubleClicked.connect(self.assign_cell_double_clicked)
+        self.assign_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.assign_table.customContextMenuRequested.connect(
+            lambda pos: self.delete_menu(self.assign_table, pos, from_assign=True))
+        self.assign_table.verticalHeader().setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.assign_table.verticalHeader().customContextMenuRequested.connect(
+            lambda pos: self.delete_menu(self.assign_table, pos, from_assign=True, header=True))
+        assign_layout.addWidget(self.assign_table, 1)
+
+        self.left_stack = QStackedWidget()               # 0: p-JRES + 2D JRES, 1: F1 traces
+        self.left_stack.addWidget(plots)
+        self.left_stack.addWidget(self.concat_view)
+        self.right_stack = QStackedWidget()              # 0: F1 trace + peak table, 1: assignments
+        self.right_stack.addWidget(self.side)
+        self.right_stack.addWidget(assign_panel)
+        self.right_stack.hide()
 
         self.splitter = splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(plots)
-        splitter.addWidget(self.side)
+        splitter.addWidget(self.left_stack)
+        splitter.addWidget(self.right_stack)
         splitter.setStretchFactor(0, 5)
-        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
 
         # 2D mouse: wheel = contour levels (as COCOA-POD), drag = pan / zoom (View panel)
@@ -606,6 +1061,22 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _, sy=sy: self.zoom_1d(sy))
             row_3.addWidget(b)
         row_3.addStretch(1)
+        row_4 = QHBoxLayout()
+        view_layout.addLayout(row_4)
+        row_4.addWidget(self.bold_label("Display:"))
+        self.display_pjres = QRadioButton("p-JRES")
+        self.display_traces = QRadioButton("F1 traces")
+        self.display_pjres.setToolTip("p-JRES projections and 2D JRES, with the peak table")
+        self.display_traces.setToolTip("Concatenated F1 traces (1D and bitmap) and the assignment "
+                                       "table (after Compare traces)")
+        self.display_group = QButtonGroup(self)
+        for i, button in enumerate((self.display_pjres, self.display_traces)):
+            self.display_group.addButton(button, i)
+            row_4.addWidget(button)
+        self.display_pjres.setChecked(True)
+        self.display_traces.setEnabled(False)
+        self.display_group.idClicked.connect(self.set_display)
+        row_4.addStretch(1)
         controls.addWidget(view_box, 3)
 
         # Peak picking (third panel): reference_Callback of MATLAB
@@ -643,7 +1114,32 @@ class MainWindow(QMainWindow):
         self.reference_combo.activated.connect(self.reference_chosen)
         pick_row_2.addWidget(self.reference_combo, 1)
         controls.addWidget(pick_box, 3)
+
+        # Trace comparison (fourth panel): Approve_trace of MATLAB, correlation only
+        comp_box = QGroupBox("Trace comparison")
+        comp_box.setStyleSheet(group_style)
+        comp_layout = QVBoxLayout(comp_box)
+        comp_row_1 = QHBoxLayout()
+        comp_layout.addLayout(comp_row_1)
+        comp_row_1.addWidget(QLabel("Corr thr"))
+        self.corr_box = QLineEdit(f"{DEFAULT_CORR_THRESHOLD:g}")
+        self.corr_box.setMaximumWidth(50)
+        self.corr_box.setToolTip("A peak is a match if the correlation of its 45° F1 trace with\n"
+                                 "the reference trace is at least this value (0-1). Enter = compare.")
+        self.corr_box.returnPressed.connect(self.run_comparison)
+        comp_row_1.addWidget(self.corr_box)
+        self.compare_button = QPushButton("Compare traces")
+        self.compare_button.setToolTip(
+            "Every spectrum vs the reference: peaks inside each tolerance, 45° F1 traces of\n"
+            "the NOT tilted spectra, Pearson correlation, best r wins (near-equal r: closest\n"
+            "in F2), a peak is used only once. Shows the F1 traces view.")
+        self.compare_button.clicked.connect(self.run_comparison)
+        comp_row_1.addWidget(self.compare_button)
+        comp_layout.addStretch(1)
+        controls.addWidget(comp_box, 2)
         controls.addStretch(1)
+        self.comparison = None
+        self.concat_order = None
 
         self.set_pan_mode()
         self.statusBar().showMessage("Choose the file type and press Load JRES")
@@ -741,6 +1237,305 @@ class MainWindow(QMainWindow):
         plot.setAutoVisible(y=True)          # y range follows the visible ppm window
         plot.enableAutoRange(axis="y")
 
+    # ---------------- TRACE COMPARISON (Approve_trace_Callback) ----------------
+    def comparison_outdated(self):
+        """Peaks, reference or tolerances changed: the comparison must be run again."""
+        if getattr(self, "comparison", None) is not None:
+            self.comparison = None
+            self.display_traces.setEnabled(False)
+            self.set_display(0)
+            self.assign_table.setRowCount(0)
+            self.assign_table.setColumnCount(0)
+            self.statusBar().showMessage("Peaks, reference or tolerances changed: "
+                                         "press Compare traces again")
+
+    def set_display(self, index):
+        """0 = p-JRES + 2D JRES (+ peak table), 1 = F1 traces (+ assignment table)."""
+        if index == 1 and self.comparison is None:
+            index = 0
+        self.display_group.button(index).setChecked(True)
+        self.left_stack.setCurrentIndex(index)
+        self.right_stack.setCurrentIndex(index)
+        if index == 1 and self.right_stack.isHidden():
+            self.right_stack.show()
+        if not self.right_stack.isHidden():          # assignment table twice as wide
+            width = ASSIGN_TABLE_WIDTH if index == 1 else 400
+            total = sum(self.splitter.sizes())
+            self.splitter.setSizes([max(total - width, 300), width])
+
+    def run_comparison(self):
+        if self.reference is None:
+            QMessageBox.warning(self, "Trace comparison", "Run the Peak picking first")
+            return
+        corr_threshold = self.read_number(self.corr_box, DEFAULT_CORR_THRESHOLD, 0, 1, "Corr thr")
+        threshold = self.read_number(self.threshold_box, DEFAULT_THRESHOLD, 0, 100, "Threshold")
+        if corr_threshold is None or threshold is None:
+            return
+
+        def progress(i, n):
+            self.statusBar().showMessage(f"Comparing traces: spectrum {i} of {n} ...")
+            QApplication.processEvents()
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.comparison = compare_traces(
+                self.data, self.reference, self.peaks[self.reference], self.tolerances,
+                threshold, corr_threshold=corr_threshold, skip=set(self.deleted),
+                progress=progress)
+            ref_ppm = self.data["f2"][self.comparison["ref_peaks"]]
+            self.table_order = [int(k) for k in np.argsort(ref_ppm)[::-1]]   # high ppm first
+            self.build_concatenated()
+            self.fill_assign_table()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.display_traces.setEnabled(True)
+        self.set_display(1)
+        self.statusBar().showMessage("Trace comparison done  |  " + self.status_counts_text())
+
+    def build_concatenated(self):
+        """Concatenated traces of the reference peaks that are not deleted (table order)."""
+        ref_ppm = self.data["f2"][self.comparison["ref_peaks"]]
+        self.concat_order = [k for k in self.table_order if not self.comparison["deleted"][k]]
+        if not self.concat_order:
+            self.concat_view.plot_1d.clear()
+            self.concat_view.image.clear()
+            return
+        self.concat_traces = concatenated_traces(self.data, self.comparison["assigned"],
+                                                 self.concat_order)
+        self.concat_view.show_traces(self.concat_traces, ref_ppm[self.concat_order],
+                                     len(self.data["f1"]), self.reference)
+
+    def status_counts_text(self):
+        status = self.comparison["status"]
+        others = np.arange(status.shape[0]) != self.reference
+        text = ", ".join(f"{STATUS_NAMES[c]} {int(np.sum(status[others] == c))}"
+                         for c in range(1, ST_DELETED))
+        n_deleted = int(self.comparison["deleted"].sum())
+        return text + (f", deleted reference peaks {n_deleted}" if n_deleted else "")
+
+    # ---- assignment table: rows = reference peaks, columns = reference + other spectra ----
+    def assign_columns(self):
+        n = self.comparison["status"].shape[0]
+        return [self.reference] + [s for s in range(n) if s != self.reference]
+
+    def fill_assign_table(self):
+        columns = self.assign_columns()
+        table = self.assign_table
+        table.clear()
+        table.setRowCount(len(self.table_order))
+        table.setColumnCount(len(columns))
+        table.setHorizontalHeaderLabels([f"Ref ({s + 1})" if s == self.reference else str(s + 1)
+                                         for s in columns])
+        table.setVerticalHeaderLabels([str(p + 1) for p in range(len(self.table_order))])
+        for row, k in enumerate(self.table_order):
+            for col, s in enumerate(columns):
+                table.setItem(row, col, self.assign_item(s, k))
+        self.set_assign_column_widths()
+        self.assign_delegate.row = self.assign_delegate.column = -1
+        self.update_assign_legend()
+
+    def set_assign_column_widths(self):
+        """Every column wide enough for a bold number with 3 decimals ("10.000"), measured with
+        the font of this computer (resizeColumnsToContents can leave them too narrow)."""
+        table = self.assign_table
+        font = QFont(table.font())
+        font.setBold(True)
+        width = QFontMetrics(font).horizontalAdvance("▶ 10.000") + 14
+        ref_width = max(width, QFontMetrics(font).horizontalAdvance(
+            f"▶ Ref ({self.reference + 1})") + 14)
+        table.horizontalHeader().setMinimumSectionSize(width)
+        for col in range(table.columnCount()):
+            table.setColumnWidth(col, ref_width if col == 0 else width)
+
+    def assign_item(self, s, k):
+        result, f2 = self.comparison, self.data["f2"]
+        index, ref_index = int(result["assigned"][s, k]), int(result["ref_peaks"][k])
+        status = int(result["status"][s, k])
+        item = QTableWidgetItem(f"{f2[index]:.3f}")
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        deleted = bool(result["deleted"][k])
+        color = np.array(STATUS_COLORS[ST_DELETED if deleted else status])
+        light = (color + (255 - color) * 0.45).astype(int)    # lighter, so the text is readable
+        if s == self.reference and not deleted:
+            light = np.array([185, 185, 185])                 # reference column: grey
+        item.setBackground(QBrush(QColor(*light)))
+        item.setForeground(QBrush(QColor(0, 0, 0)))           # black text, also in dark mode
+        if result["manual"][s, k] or s == self.reference or deleted:
+            font = QFont()
+            font.setBold(s == self.reference or bool(result["manual"][s, k]))
+            font.setItalic(bool(result["manual"][s, k]))
+            font.setStrikeOut(deleted)                         # deleted peak: crossed out
+            item.setFont(font)
+        if deleted:
+            item.setToolTip(f"Reference peak {f2[ref_index]:.3f} ppm: DELETED "
+                            "(right click to restore)")
+            return item
+        r = result["corr"][s, k]
+        item.setToolTip(
+            f"Spectrum {s + 1}\nReference peak {f2[ref_index]:.3f} ppm\n"
+            f"Assigned {f2[index]:.3f} ppm (Δ {index - ref_index:+d} points)\n"
+            f"r = {'—' if np.isnan(r) else f'{r:.3f}'}\n{STATUS_NAMES[status]}"
+            + ("\n(changed by hand)" if result["manual"][s, k] else ""))
+        return item
+
+    def update_assign_legend(self):
+        status = self.comparison["status"]
+        others = np.arange(status.shape[0]) != self.reference
+        parts = []
+        for code, (color, name) in enumerate(zip(STATUS_COLORS, STATUS_NAMES)):
+            if code == ST_DELETED:
+                count = int(self.comparison["deleted"].sum())    # reference peaks
+                name = "deleted peaks"
+            else:
+                count = int(np.sum(status[others] == code)) if code else status.shape[1]
+            parts.append(f'<span style="color: rgb{color}; font-size: 13pt;">&#9632;</span> '
+                         f"{name}: {count}")
+        manual = int(self.comparison["manual"].sum())
+        self.assign_legend.setText("&nbsp;&nbsp; ".join(parts) +
+                                   (f"&nbsp;&nbsp; <b><i>by hand: {manual}</i></b>" if manual else ""))
+
+    def assign_cell_clicked(self, row, col):
+        """Click a cell: select that spectrum and zoom to that reference peak's trace."""
+        if self.comparison is None:
+            return
+        self.mark_assign_cell(row, col)
+        k = self.table_order[row]
+        position = self.concat_order.index(k) if k in self.concat_order else None
+        self.concat_view.select(self.assign_columns()[col], position)
+
+    def mark_assign_cell(self, row, col):
+        """Black frame on the selected spectrum (column) and cell; its header in bold."""
+        table = self.assign_table
+        old = self.assign_delegate.column
+        for c, bold in ((old, False), (col, True)):
+            header = table.horizontalHeaderItem(c) if c >= 0 else None
+            if header is not None:
+                font = header.font()
+                font.setBold(bold)
+                header.setFont(font)
+                header.setText(header.text().strip("▶ ") if not bold else "▶ " + header.text())
+        self.assign_delegate.row, self.assign_delegate.column = row, col
+        table.viewport().update()
+
+    def bitmap_clicked(self, s, position):
+        """Click in the bitmap: select the same cell in the table."""
+        col = self.assign_columns().index(s)
+        row = self.table_order.index(self.concat_order[position])
+        self.assign_table.setCurrentCell(row, col)
+        self.assign_table.scrollToItem(self.assign_table.item(row, col))
+        self.mark_assign_cell(row, col)
+        self.concat_view.select(s, None)
+
+    def assign_cell_double_clicked(self, row, col):
+        """Double click: choose another peak of that spectrum for that reference peak."""
+        if self.comparison is None:
+            return
+        s, k = self.assign_columns()[col], int(self.table_order[row])
+        if s == self.reference or self.comparison["deleted"][k]:
+            return
+        f2, result = self.data["f2"], self.comparison
+        ref_index = int(result["ref_peaks"][k])
+        menu = QMenu(self)
+        menu.addSection(f"Spectrum {s + 1}, reference peak {f2[ref_index]:.3f} ppm")
+        current = int(result["assigned"][s, k])
+        for index, r, user in candidate_peaks(self.data, result, s, k):
+            used = "" if user is None or user == k else f"   (now on {f2[result['ref_peaks'][user]]:.3f})"
+            mark = "● " if index == current and not result["no_peak"][s, k] else "    "
+            action = menu.addAction(f"{mark}{f2[index]:.3f} ppm   Δ {index - ref_index:+d}   "
+                                    f"r = {'—' if np.isnan(r) else f'{r:.3f}'}{used}")
+            action.setData(index)
+        menu.addSeparator()
+        none_action = menu.addAction(("● " if result["no_peak"][s, k] else "    ") +
+                                     "No peak: use the reference position")
+        none_action.setData(-1)
+        chosen = menu.exec(self.assign_table.viewport().mapToGlobal(
+            self.assign_table.visualItemRect(self.assign_table.item(row, col)).center()))
+        if chosen is None:
+            return
+        index = chosen.data()
+        changed = reassign(self.data, result, s, k, None if index == -1 else int(index))
+        self.refresh_spectrum(s, changed)
+        self.statusBar().showMessage(
+            f"Spectrum {s + 1}: reference peak {f2[ref_index]:.3f} ppm changed by hand"
+            + (" (swapped with " + ", ".join(f"{f2[result['ref_peaks'][kk]]:.3f}" for kk in changed[1:])
+               + ")" if len(changed) > 1 else "") + "  |  " + self.status_counts_text())
+
+    def refresh_spectrum(self, s, changed):
+        """After a manual change: table cells, concatenated traces and bitmap of spectrum s."""
+        n = len(self.data["f1"])
+        col = self.assign_columns().index(s)
+        positions = {int(k): p for p, k in enumerate(self.concat_order)}
+        for k in changed:
+            self.assign_table.setItem(self.table_order.index(int(k)), col, self.assign_item(s, k))
+            p = positions.get(int(k))
+            if p is None:
+                continue
+            self.concat_traces[s, p * n:(p + 1) * n] = trace_45(
+                self.data["raw"][:, :, s], self.data["f1"], self.data["f2"],
+                self.data["f2"][self.comparison["assigned"][s, k]])
+        self.concat_view.update_row(s)
+        self.concat_view.select(s, None)
+        self.update_assign_legend()
+
+    # ---------------- DELETE A REFERENCE PEAK (whole row) ----------------
+    def delete_menu(self, table, pos, from_assign, header=False):
+        """Right click on a reference peak: delete it in every spectrum, or restore it."""
+        if self.reference is None:
+            return
+        row = table.verticalHeader().logicalIndexAt(pos) if header else table.indexAt(pos).row()
+        if row < 0:
+            return
+        if from_assign:
+            if self.comparison is None:
+                return
+            k = self.table_order[row]
+        else:
+            k = row
+        ppm = self.data["f2"][self.peaks[self.reference][k]]
+        menu = QMenu(self)
+        if k in self.deleted:
+            action = menu.addAction(f"Restore reference peak {ppm:.3f} ppm")
+        else:
+            action = menu.addAction(f"Delete reference peak {ppm:.3f} ppm (all spectra)")
+        widget = table.verticalHeader() if header else table.viewport()
+        if menu.exec(widget.mapToGlobal(pos)) is action:
+            self.toggle_deleted(k)
+
+    def toggle_deleted(self, k):
+        f2 = self.data["f2"]
+        ppm = f2[self.peaks[self.reference][k]]
+        delete = k not in self.deleted
+        if delete:
+            self.deleted.add(k)
+        else:
+            self.deleted.discard(k)
+        self.fill_peak_table()
+        message = f"Reference peak {ppm:.3f} ppm {'deleted' if delete else 'restored'}"
+        result = self.comparison
+        if result is not None:
+            result["deleted"][k] = delete
+            others = [s for s in range(result["status"].shape[0]) if s != self.reference]
+            if not delete and result["skipped"][k]:
+                # it was deleted before Compare traces: no peaks assigned yet -> reference
+                # position, as 'no peak' (press Compare traces to assign it properly)
+                ref_index = int(result["ref_peaks"][k])
+                for s in others:
+                    result["assigned"][s, k] = ref_index
+                    result["no_peak"][s, k] = True
+                    result["corr"][s, k] = cell_correlation(self.data, result, s, k, ref_index)
+                message += " (it was deleted before Compare traces: press Compare traces to assign it)"
+            for s in others:
+                result["status"][s, k] = cell_status(result, s, k)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.build_concatenated()
+                self.fill_assign_table()
+            finally:
+                QApplication.restoreOverrideCursor()
+            if delete:
+                message += ". Its peaks stay used until the next Compare traces"
+        self.statusBar().showMessage(message)
+
     def draw_tolerance_bars(self):
         """Tolerance of each reference peak as |---| at the peak height, black (as MATLAB:
         line from f2(index - tol) to f2(index + tol) and two ends of +-0.8). The peaks of
@@ -769,10 +1564,11 @@ class MainWindow(QMainWindow):
         """New data: forget peaks, reference and table."""
         self.peaks, self.peak_counts, self.reference = None, None, None
         self.tolerances = None
+        self.comparison_outdated()
         self.reference_combo.clear()
         self.peak_table.setRowCount(0)
         self.clear_trace()
-        self.side.hide()
+        self.right_stack.hide()
 
     def read_number(self, box, default, low, high, name, whole=False):
         """Value of a box. Empty -> default (written in the box). Outside [low, high] -> None."""
@@ -835,6 +1631,8 @@ class MainWindow(QMainWindow):
         self.reference_combo.setCurrentIndex(index)
         n_peaks = len(self.peaks[index])
         self.tolerances = np.full(n_peaks, tolerance, dtype=int)   # tolerance_dafualt
+        self.deleted = set()
+        self.comparison_outdated()
         self.analyse_multiplets()
         self.fill_peak_table()
         self.draw_projections()
@@ -886,12 +1684,21 @@ class MainWindow(QMainWindow):
                     item.setForeground(pg.mkColor(0, 100, 0))   # dark green, as MATLAB
                 if col < 4:                                  # only the tolerance is editable
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if row in self.deleted:                      # deleted reference peak
+                    color = np.array(STATUS_COLORS[ST_DELETED])
+                    light = (color + (255 - color) * 0.45).astype(int)
+                    item.setBackground(QBrush(QColor(*light)))
+                    item.setForeground(QBrush(QColor(0, 0, 0)))
+                    font = item.font()
+                    font.setStrikeOut(True)
+                    item.setFont(font)
+                    item.setToolTip("Deleted reference peak (right click to restore)")
                 table.setItem(row, col, item)
         table.setCurrentCell(-1, -1)
         table.clearSelection()
         table.blockSignals(False)
-        if self.side.isHidden():
-            self.side.show()
+        if self.right_stack.isHidden():
+            self.right_stack.show()
             total = sum(self.splitter.sizes())
             self.splitter.setSizes([total - 400, 400])
 
@@ -969,6 +1776,7 @@ class MainWindow(QMainWindow):
         item.setText(str(self.tolerances[row]))          # back to the valid value
         self.peak_table.blockSignals(False)
         self.draw_tolerance_bars()
+        self.comparison_outdated()
 
     def apply_tolerance_to_all(self):
         """Enter in the Tolerance box: the same tolerance for all the peaks of the table."""
@@ -980,6 +1788,7 @@ class MainWindow(QMainWindow):
             self.tolerances[:] = tolerance
             self.fill_peak_table()
             self.draw_tolerance_bars()
+            self.comparison_outdated()
 
     def draw_mean_jres(self):
         """(A) 2D JRES: mean (sum) of the tilted spectra, grey contours. All levels are
