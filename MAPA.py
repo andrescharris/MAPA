@@ -17,6 +17,8 @@ Step 9: everything inside the main window: Display p-JRES / F1 traces, and the a
         cell to change the assigned peak by hand (swapped automatically if already used).
 Step 10: right click a reference peak (assignment or peak table): delete it from every spectrum,
         the table and the concatenated traces (or restore it).
+Step 12: the View panel (Pan, Box / H / V zoom, Reset, X / Y steps) works on the view shown
+        (p-JRES, F1 traces or 1D rebuilt), and Save fig. (width in cm and dpi, as COCOA-POD).
 Step 11: 1D rebuilt (Exportdata_Callback): for every spectrum, the F1 trace of each assigned peak
         is put CENTRED on the F2 index of its reference peak (a zero row of length F2 per
         reference peak) and the rows are summed -> aligned 1H spectrum. Display '1D rebuilt'
@@ -37,14 +39,15 @@ import numpy as np
 import pyqtgraph as pg
 import contourpy
 from scipy.signal import find_peaks
-from PyQt6.QtCore import Qt, QRectF
-from PyQt6.QtGui import QTransform, QColor, QBrush, QFont, QPen, QFontMetrics
+from PyQt6.QtCore import Qt, QRectF, QRect, QPoint, QSizeF, QMarginsF
+from PyQt6.QtGui import (QTransform, QColor, QBrush, QFont, QPen, QFontMetrics, QImage, QPainter,
+                         QPdfWriter, QPageSize, QRegion)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QComboBox, QLabel, QFileDialog, QMessageBox, QGraphicsRectItem,
     QLineEdit, QSplitter, QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView,
     QStackedWidget, QRadioButton, QButtonGroup, QMenu, QStyledItemDelegate, QStyle,
-    QStyleOptionViewItem,
+    QStyleOptionViewItem, QDialog, QFormLayout, QDoubleSpinBox, QDialogButtonBox,
 )
 
 pg.setConfigOption("background", "w")
@@ -831,6 +834,7 @@ class ConcatenatedView(QWidget):
         self.selected = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)               # no grey band between the 1D and the bitmap (Save fig.)
         self.plot_1d = boxed_plot("", "Intensity")
         self.plot_1d.getPlotItem().getViewBox().invertX(False)
         self.plot_map = boxed_plot("Reference peak (ppm): its F1 trace, one after the other "
@@ -863,6 +867,9 @@ class ConcatenatedView(QWidget):
         self.x = x
 
         self.plot_1d.clear()
+        for line in getattr(self, "map_lines", []):      # separators of the previous bitmap
+            self.plot_map.removeItem(line)
+        self.map_lines = []
         self.curves = {}
         for s in range(n_spectra):
             if s != reference:
@@ -889,6 +896,8 @@ class ConcatenatedView(QWidget):
                                                     else (160, 160, 160), width=1,
                                                     style=Qt.PenStyle.DotLine))
                 plot.addItem(line)
+                if plot is self.plot_map:
+                    self.map_lines.append(line)
         step = max(1, int(np.ceil(n_peaks / 14)))
         ticks = [[(k * n_f1 + n_f1 / 2, f"{ref_ppm[k]:.3f}") for k in range(0, n_peaks, step)],
                  [(k * n_f1 + n_f1 / 2, f"{ref_ppm[k]:.3f}") for k in range(n_peaks) if k % step]]
@@ -901,6 +910,14 @@ class ConcatenatedView(QWidget):
                           f"{n_points} points per row  |  reference: spectrum {reference + 1} "
                           "(dashed blue)  |  colour: 0 (blue) to the 99.5 percentile (red)  |  "
                           "click the bitmap to select the cell in the table")
+
+    def reset(self):
+        """Everything: all traces, all spectra, intensity auto."""
+        if self.traces is None:
+            return
+        self.plot_1d.setXRange(-0.5, self.traces.shape[1] - 0.5, padding=0)
+        self.plot_1d.enableAutoRange(axis="y")
+        self.plot_map.setYRange(0.5, self.traces.shape[0] + 0.5, padding=0)
 
     def update_row(self, s):
         """A spectrum changed by hand: redraw its curve and its bitmap row."""
@@ -949,6 +966,7 @@ class RebuiltView(QWidget):
         self.selected = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)               # no grey band between the 1D and the bitmap (Save fig.)
         self.plot_1d = boxed_plot("", "Intensity")
         self.plot_map = boxed_plot("Chemical shift (ppm)", "Spectrum")
         vb = self.plot_map.getPlotItem().getViewBox()
@@ -1009,6 +1027,14 @@ class RebuiltView(QWidget):
                           f"{reference + 1} (dashed blue)  |  colour: 0 (blue) to the 99.5 "
                           "percentile (red)  |  click the bitmap to select the cell in the table")
 
+    def reset(self):
+        """Whole spectrum (all F2), all spectra, intensity auto."""
+        if self.spectra is None:
+            return
+        self.plot_1d.setXRange(float(self.f2.min()), float(self.f2.max()), padding=0)
+        self.plot_1d.enableAutoRange(axis="y")
+        self.plot_map.setYRange(0.5, self.spectra.shape[0] + 0.5, padding=0)
+
     def update_row(self, s, row):
         self.spectra[s] = row
         self.curves[s].setData(self.f2, row)
@@ -1043,6 +1069,72 @@ class RebuiltView(QWidget):
         if 0 <= s < self.spectra.shape[0] and len(self.ref_ppm):
             position = int(np.argmin(np.abs(self.ref_ppm - point.x())))   # closest reference peak
             self.on_click(s, position)
+
+
+class SaveFigureDialog(QDialog):
+    """Options for Save fig. (as COCOA-POD): what to save, width and resolution (dpi).
+    The height follows the proportions on the screen: resize the window first to change them."""
+
+    TARGETS = ["Plots: 1D + 2D / bitmap", "2D / bitmap", "1D plot", "Whole window"]
+
+    def __init__(self, parent, size_of):
+        super().__init__(parent)
+        self.setWindowTitle("Save figure")
+        self.size_of = size_of            # function: target name -> (width, height) on screen
+        form = QFormLayout(self)
+
+        self.target = QComboBox()
+        self.target.addItems(self.TARGETS)
+        form.addRow("Save:", self.target)
+
+        self.width_cm = QDoubleSpinBox()
+        self.width_cm.setRange(2, 100)
+        self.width_cm.setDecimals(1)
+        self.width_cm.setSingleStep(0.5)
+        self.width_cm.setValue(17.0)
+        self.width_cm.setSuffix(" cm")
+        self.width_cm.setToolTip("17 cm = full page width (double column)\n8.5 cm = one column")
+        form.addRow("Width:", self.width_cm)
+
+        self.dpi = QComboBox()
+        self.dpi.setEditable(True)
+        self.dpi.addItems(["150", "300", "600", "1200"])
+        self.dpi.setCurrentText("300")
+        form.addRow("Resolution (dpi):", self.dpi)
+
+        self.info = QLabel()
+        self.info.setStyleSheet("color: gray;")
+        form.addRow("", self.info)
+        note = QLabel("Height keeps the proportions on the screen.\n"
+                      "Format from the file name: .png, .tif, .jpg or .pdf (vector).")
+        note.setStyleSheet("color: gray; font-size: 9pt;")
+        form.addRow(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+        for signal in (self.target.currentIndexChanged, self.width_cm.valueChanged,
+                       self.dpi.currentTextChanged):
+            signal.connect(self.update_info)
+        self.update_info()
+
+    def get_dpi(self):
+        try:
+            return max(50, min(2400, int(float(self.dpi.currentText()))))
+        except ValueError:
+            return 300
+
+    def update_info(self, *args):
+        w, h = self.size_of(self.target.currentText())
+        width_cm = self.width_cm.value()
+        height_cm = width_cm * h / w if w else 0
+        dpi = self.get_dpi()
+        px_w, px_h = round(width_cm / 2.54 * dpi), round(height_cm / 2.54 * dpi)
+        self.info.setText(f"{width_cm:.1f} x {height_cm:.1f} cm  ->  {px_w} x {px_h} pixels "
+                          f"at {dpi} dpi")
 
 
 class MainWindow(QMainWindow):
@@ -1153,8 +1245,16 @@ class MainWindow(QMainWindow):
         vb.wheelEvent = self.contour_wheel       # only the 2D plot (not the whole window)
         self.zoom_axis = None      # None = normal, 'x' = horizontal zoom, 'y' = vertical zoom
         self.sel_rect = None       # selection band while dragging
-        self._orig_drag = vb.mouseDragEvent
-        vb.mouseDragEvent = self.mouse_drag
+        self.sel_plot = None       # plot that holds it
+        # plots that follow the View panel mouse mode (2D JRES, and 1D + bitmap of the
+        # F1 traces and 1D rebuilt views)
+        self.mode_plots = [self.jres_plot, self.concat_view.plot_1d, self.concat_view.plot_map,
+                           self.rebuilt_view.plot_1d, self.rebuilt_view.plot_map]
+        for plot in self.mode_plots:
+            plot_vb = plot.getViewBox()
+            plot_vb.mouseDragEvent = (lambda ev, axis=None, plot=plot,
+                                      orig=plot_vb.mouseDragEvent:
+                                      self.mouse_drag(ev, axis, plot, orig))
 
         # ---- control panels ----
         controls = QHBoxLayout()
@@ -1188,11 +1288,12 @@ class MainWindow(QMainWindow):
         self.btn_hzoom = QPushButton("H zoom")
         self.btn_vzoom = QPushButton("V zoom")
         self.btn_reset = QPushButton("Reset")
-        self.btn_pan.setToolTip("Drag to move the 2D")
+        self.btn_pan.setToolTip("Drag to move the plots (2D, bitmaps and their 1D)")
         self.btn_zoom.setToolTip("Drag a rectangle to zoom both axes")
         self.btn_hzoom.setToolTip("Drag left-right to zoom only the ppm axis")
-        self.btn_vzoom.setToolTip("Drag up-down to zoom only the F1 axis")
-        self.btn_reset.setToolTip("Full spectrum")
+        self.btn_vzoom.setToolTip("Drag up-down to zoom only the vertical axis\n"
+                                  "(F1, intensity or spectra in the bitmap)")
+        self.btn_reset.setToolTip("Full view of the display shown (p-JRES, F1 traces or 1D rebuilt)")
         for b in (self.btn_pan, self.btn_zoom, self.btn_hzoom, self.btn_vzoom):
             b.setCheckable(True)
         self.btn_pan.clicked.connect(self.set_pan_mode)
@@ -1205,10 +1306,10 @@ class MainWindow(QMainWindow):
 
         # 2D step zoom: (label, x factor, y factor, tooltip); < 1 zooms in, > 1 zooms out
         row_2.addWidget(self.bold_label("2D:"))
-        for label, sx, sy, tip in [("X +", 0.8, 1, "Zoom in horizontally (ppm)"),
-                                   ("X −", 1.25, 1, "Zoom out horizontally (ppm)"),
-                                   ("Y +", 1, 0.8, "Zoom in vertically (F1)"),
-                                   ("Y −", 1, 1.25, "Zoom out vertically (F1)")]:
+        for label, sx, sy, tip in [("X +", 0.8, 1, "Zoom in horizontally (ppm / traces)"),
+                                   ("X −", 1.25, 1, "Zoom out horizontally"),
+                                   ("Y +", 1, 0.8, "Zoom in vertically (F1 / spectra in the bitmap)"),
+                                   ("Y −", 1, 1.25, "Zoom out vertically")]:
             b = QPushButton(label)
             b.setToolTip(tip)
             b.clicked.connect(lambda _, sx=sx, sy=sy: self.zoom_step(sx, sy))
@@ -1223,6 +1324,11 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _, sy=sy: self.zoom_1d(sy))
             row_3.addWidget(b)
         row_3.addStretch(1)
+        self.save_fig_button = QPushButton("Save fig.")
+        self.save_fig_button.setToolTip("Save the plots of the display shown: choose the width "
+                                        "(cm) and the resolution (dpi)")
+        self.save_fig_button.clicked.connect(self.save_figure)
+        row_3.addWidget(self.save_fig_button)
         row_4 = QHBoxLayout()
         view_layout.addLayout(row_4)
         row_4.addWidget(self.bold_label("Display:"))
@@ -2033,7 +2139,7 @@ class MainWindow(QMainWindow):
         drawn once; the mouse wheel only shows or hides them (fast)."""
         plot = self.jres_plot
         plot.clear()
-        self.sel_rect = None
+        self.sel_rect = self.sel_plot = None
         pen = pg.mkPen(MEAN_GRAY, width=1)
         self.mean_contours = []
         for segment in self.mean_segments:
@@ -2062,12 +2168,21 @@ class MainWindow(QMainWindow):
         ev.accept()
 
     # ---------------- VIEW: zoom / pan ----------------
+    def active_plots(self):
+        """(2D / bitmap plot, 1D plot) of the display shown."""
+        index = self.left_stack.currentIndex()
+        if index == 1:
+            return self.concat_view.plot_map, self.concat_view.plot_1d
+        if index == 2:
+            return self.rebuilt_view.plot_map, self.rebuilt_view.plot_1d
+        return self.jres_plot, self.proj_plot
+
     def zoom_step(self, sx, sy):
-        self.jres_plot.getViewBox().scaleBy((sx, sy))    # zoom around the centre
+        self.active_plots()[0].getViewBox().scaleBy((sx, sy))    # zoom around the centre
 
     def zoom_1d(self, sy):
-        """Intensity zoom of the 1D stack; the baseline (0) stays fixed, so small peaks grow."""
-        vb = self.proj_plot.getViewBox()
+        """Intensity zoom of the 1D; the baseline (0) stays fixed, so small peaks grow."""
+        vb = self.active_plots()[1].getViewBox()
         xr, yr = vb.viewRange()
         cy = 0.0 if yr[0] <= 0 <= yr[1] else yr[0]
         vb.disableAutoRange(axis="y")                     # keep the manual intensity zoom
@@ -2077,33 +2192,41 @@ class MainWindow(QMainWindow):
         self.reset_buttons()
         self.zoom_axis = None
         self.btn_pan.setChecked(True)
-        vb = self.jres_plot.getViewBox()
-        vb.setMouseMode(pg.ViewBox.PanMode)
-        vb.setMouseEnabled(x=True, y=True)
-        self.jres_plot.setCursor(Qt.CursorShape.OpenHandCursor)
+        for plot in self.mode_plots:
+            vb = plot.getViewBox()
+            vb.setMouseMode(pg.ViewBox.PanMode)
+            vb.setMouseEnabled(x=True, y=True)
+            plot.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def set_zoom_mode(self, axis=None):
         """axis=None: box zoom, 'x': horizontal only, 'y': vertical only."""
         self.reset_buttons()
         self.zoom_axis = axis
         {None: self.btn_zoom, "x": self.btn_hzoom, "y": self.btn_vzoom}[axis].setChecked(True)
-        vb = self.jres_plot.getViewBox()
-        vb.setMouseMode(pg.ViewBox.RectMode)
-        vb.setMouseEnabled(x=True, y=True)
         cursors = {None: Qt.CursorShape.CrossCursor, "x": Qt.CursorShape.SizeHorCursor,
                    "y": Qt.CursorShape.SizeVerCursor}
-        self.jres_plot.setCursor(cursors[axis])
+        for plot in self.mode_plots:
+            vb = plot.getViewBox()
+            vb.setMouseMode(pg.ViewBox.RectMode)
+            vb.setMouseEnabled(x=True, y=True)
+            plot.setCursor(cursors[axis])
 
     def reset_buttons(self):
         for b in (self.btn_pan, self.btn_zoom, self.btn_hzoom, self.btn_vzoom):
             b.setChecked(False)
 
-    def mouse_drag(self, ev, axis=None):
+    def remove_sel_rect(self):
+        if self.sel_rect is not None:
+            if self.sel_rect.scene() is not None:
+                self.sel_plot.removeItem(self.sel_rect)
+            self.sel_rect = self.sel_plot = None
+
+    def mouse_drag(self, ev, axis=None, plot=None, orig=None):
         """Horizontal / vertical zoom by dragging a band; other modes: pyqtgraph default."""
         if self.zoom_axis is None or ev.button() != Qt.MouseButton.LeftButton:
-            return self._orig_drag(ev, axis)
+            return orig(ev, axis)
         ev.accept()
-        vb = self.jres_plot.getViewBox()
+        vb = plot.getViewBox()
         p0 = vb.mapSceneToView(ev.buttonDownScenePos())
         p1 = vb.mapSceneToView(ev.scenePos())
         xr, yr = vb.viewRange()
@@ -2115,30 +2238,114 @@ class MainWindow(QMainWindow):
             rect = QRectF(xr[0], y0, xr[1] - xr[0], y1 - y0)
 
         if ev.isFinish():
-            if self.sel_rect is not None:
-                self.jres_plot.removeItem(self.sel_rect)
-                self.sel_rect = None
+            self.remove_sel_rect()
             if self.zoom_axis == "x" and rect.width() > 0:
                 vb.setXRange(rect.left(), rect.right(), padding=0)
             elif self.zoom_axis == "y" and rect.height() > 0:
+                vb.disableAutoRange(axis="y")
                 vb.setYRange(rect.top(), rect.bottom(), padding=0)
         else:
-            if self.sel_rect is None:
+            if self.sel_rect is not None and self.sel_plot is not plot:
+                self.remove_sel_rect()
+            if self.sel_rect is None or self.sel_rect.scene() is None:
                 self.sel_rect = QGraphicsRectItem()
                 self.sel_rect.setPen(pg.mkPen((255, 0, 0), width=1))
                 self.sel_rect.setBrush(pg.mkBrush(255, 0, 0, 40))
                 self.sel_rect.setZValue(100)
-                self.jres_plot.addItem(self.sel_rect)
+                plot.addItem(self.sel_rect)
+                self.sel_plot = plot
             self.sel_rect.setRect(rect)
 
     def reset_view(self):
-        """Full spectrum: all F2, F1 = +-F1_LIMIT (as MATLAB YLim), 1D intensity auto."""
+        """p-JRES: all F2, F1 = +-F1_LIMIT (as MATLAB YLim), 1D intensity auto.
+        F1 traces / 1D rebuilt: everything (all traces or all F2, all spectra)."""
+        index = self.left_stack.currentIndex()
+        if index in (1, 2):
+            (self.concat_view if index == 1 else self.rebuilt_view).reset()
+            self.set_pan_mode()
+            return
         if self.data is not None:
             f2 = self.data["f2"]
             self.jres_plot.getViewBox().setRange(xRange=(f2.min(), f2.max()),
                                                  yRange=(-F1_LIMIT, F1_LIMIT), padding=0)
         self.proj_plot.enableAutoRange(axis="y")
         self.set_pan_mode()
+
+    # ---------------- SAVE FIGURE (as COCOA-POD) ----------------
+    def figure_source(self, target):
+        """(widget, region of that widget, background colour) for each Save option, for the
+        display shown. The plots are rendered through the central widget."""
+        central = self.centralWidget()
+        if target == "Whole window":
+            return self, self.rect(), self.palette().window().color()
+        plot_2d, plot_1d = self.active_plots()
+
+        def region(widget):
+            return QRect(widget.mapTo(central, QPoint(0, 0)), widget.size())
+
+        if target == "2D / bitmap":
+            return central, region(plot_2d), Qt.GlobalColor.white
+        if target == "1D plot":
+            return central, region(plot_1d), Qt.GlobalColor.white
+        return central, region(plot_1d).united(region(plot_2d)), Qt.GlobalColor.white
+
+    def save_figure(self):
+        """Save fig.: choose what to save, the width (cm) and the dpi, then the file.
+        .png / .tif / .jpg are images at that dpi; .pdf keeps the lines as vectors."""
+        def size_of(target):
+            area = self.figure_source(target)[1]
+            return area.width(), area.height()
+
+        dialog = SaveFigureDialog(self, size_of)
+        if not dialog.exec():
+            return
+        target = dialog.target.currentText()
+        width_cm, dpi = dialog.width_cm.value(), dialog.get_dpi()
+        default = ["MAPA_pJRES.png", "MAPA_F1_traces.png",
+                   "MAPA_1D_rebuilt.png"][self.left_stack.currentIndex()]
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save figure", default,
+            "PNG (*.png);;TIFF (*.tif *.tiff);;JPEG (*.jpg);;PDF, vector (*.pdf)")
+        if not path:
+            return
+
+        widget, area, background = self.figure_source(target)
+        width_in = width_cm / 2.54
+        height_in = width_in * area.height() / area.width()
+        try:
+            if path.lower().endswith(".pdf"):
+                writer = QPdfWriter(path)
+                writer.setResolution(dpi)
+                writer.setPageSize(QPageSize(QSizeF(width_in * 25.4, height_in * 25.4),
+                                             QPageSize.Unit.Millimeter))
+                writer.setPageMargins(QMarginsF(0, 0, 0, 0))
+                painter = QPainter(writer)
+                scale = writer.width() / area.width()
+            else:
+                px_w, px_h = round(width_in * dpi), round(height_in * dpi)
+                image = QImage(px_w, px_h, QImage.Format.Format_ARGB32)
+                image.fill(background)
+                image.setDotsPerMeterX(round(dpi / 0.0254))     # the dpi is written in the file
+                image.setDotsPerMeterY(round(dpi / 0.0254))
+                painter = QPainter(image)
+                scale = px_w / area.width()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            painter.scale(scale, scale)
+            widget.render(painter, QPoint(0, 0), QRegion(area))
+            painter.end()
+            if not path.lower().endswith(".pdf"):
+                if path.lower().endswith((".jpg", ".jpeg")):
+                    image = image.convertToFormat(QImage.Format.Format_RGB32)
+                if not image.save(path, quality=95):
+                    raise OSError("this image format could not be written "
+                                  "(use .png, .tif, .jpg or .pdf)")
+        except Exception as error:
+            QMessageBox.critical(self, "Save figure", f"Could not save the figure:\n{error}")
+            return
+        self.statusBar().showMessage(
+            f"Figure saved: {path}  |  {target}, {width_cm:.1f} x {height_in * 2.54:.1f} cm, "
+            f"{dpi} dpi")
 
 
 # -------- Run App --------
