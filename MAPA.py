@@ -17,6 +17,11 @@ Step 9: everything inside the main window: Display p-JRES / F1 traces, and the a
         cell to change the assigned peak by hand (swapped automatically if already used).
 Step 10: right click a reference peak (assignment or peak table): delete it from every spectrum,
         the table and the concatenated traces (or restore it).
+Step 11: 1D rebuilt (Exportdata_Callback): for every spectrum, the F1 trace of each assigned peak
+        is put CENTRED on the F2 index of its reference peak (a zero row of length F2 per
+        reference peak) and the rows are summed -> aligned 1H spectrum. Display '1D rebuilt'
+        (1D on top, bitmap below) and Export: 1D rebuilt and concatenated F1 traces as
+        tab-separated .csv, the format read by the STOCSY 1D app.
 
 Same logic as MAPA_2024_1.m (load_JRES_Callback) and its functions
 nmrRead2D.m, jres_tilt.m, jresSymmetrize.m and findClosest.m.
@@ -25,6 +30,7 @@ Two versions of the data are kept, as in MATLAB:
   - raw   (not tilted, not symmetrized): the 45 degree traces are taken from here
   - tilt  (tilted + symmetrized):         projections, peak picking and the figure
 """
+import os
 import sys
 
 import numpy as np
@@ -392,6 +398,45 @@ def concatenated_traces(data, assigned, order):
             out[s, position * len(f1):(position + 1) * len(f1)] = trace_45(
                 raw[:, :, s], f1, f2, f2[assigned[s, k]])
     return out
+
+
+def rebuilt_spectra(data, assigned, ref_peaks, order):
+    """1D rebuilt (Exportdata_Callback of MAPA_2024_1.m): for every spectrum, the 45 degree F1
+    trace of the peak assigned to each reference peak in `order` is placed CENTRED on the F2
+    index of that reference peak, and all of them are summed: spectra x n F2.
+    A trace that would go past the ends of F2 is cut (MATLAB would stop with an index error;
+    the 100 zeros added to each side of F2 normally avoid it)."""
+    f1, f2, raw = data["f1"], data["f2"], data["raw"]
+    n1, n2 = len(f1), len(f2)
+    half = (n1 - 1) // 2                      # (length(jres_f1) - 1) / 2
+    n_spectra = assigned.shape[0]
+    out = np.zeros((n_spectra, n2), dtype=np.float64)
+    for s in range(n_spectra):
+        out[s] = rebuilt_row(raw[:, :, s], f1, f2, assigned[s], ref_peaks, order, half)
+    return out
+
+
+def rebuilt_row(raw_spectrum, f1, f2, assigned_row, ref_peaks, order, half=None):
+    """One spectrum of the 1D rebuilt (see rebuilt_spectra)."""
+    n1, n2 = len(f1), len(f2)
+    if half is None:
+        half = (n1 - 1) // 2
+    row = np.zeros(n2, dtype=np.float64)
+    for k in order:
+        trace = trace_45(raw_spectrum, f1, f2, f2[assigned_row[k]])
+        start = int(ref_peaks[k]) - half              # index_f - (length(jres_f1) - 1) / 2
+        lo, hi = max(start, 0), min(start + n1, n2)   # cut at the ends of F2
+        if hi > lo:
+            row[lo:hi] += trace[lo - start:hi - start]
+    return row
+
+
+def write_stocsy_csv(path, x, spectra, x_name):
+    """Tab-separated file read by the STOCSY 1D app (as a MestReNova export): first column = x,
+    then one column per spectrum. spectra: n spectra x n points."""
+    header = "\t".join([x_name] + [f"Spectrum {s + 1}" for s in range(spectra.shape[0])])
+    table = np.column_stack([np.asarray(x, dtype=float), np.asarray(spectra, dtype=float).T])
+    np.savetxt(path, table, delimiter="\t", header=header, comments="", fmt="%.8g")
 
 
 def jet_lut(n=256):
@@ -891,6 +936,115 @@ class ConcatenatedView(QWidget):
             self.on_click(s, position)
 
 
+class RebuiltView(QWidget):
+    """1D rebuilt spectra (F2 in ppm): 1D (all spectra) on top and bitmap (jet, blue = 0) below.
+    A click in the bitmap selects that spectrum and the closest reference peak:
+    on_click(spectrum, position in the concatenated order)."""
+
+    def __init__(self, on_click=None):
+        super().__init__()
+        self.on_click = on_click
+        self.spectra = None
+        self.curves = {}
+        self.selected = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.plot_1d = boxed_plot("", "Intensity")
+        self.plot_map = boxed_plot("Chemical shift (ppm)", "Spectrum")
+        vb = self.plot_map.getPlotItem().getViewBox()
+        vb.invertY(True)
+        self.plot_map.setXLink(self.plot_1d)
+        self.image = pg.ImageItem()
+        self.image.setLookupTable(jet_lut())
+        self.plot_map.addItem(self.image)
+        self.row_mark = QGraphicsRectItem()
+        self.row_mark.setPen(pg.mkPen((255, 255, 255), width=2))
+        self.row_mark.setBrush(pg.mkBrush(None))
+        self.row_mark.setZValue(20)
+        self.row_mark.hide()
+        self.plot_map.addItem(self.row_mark)
+        self.plot_map.scene().sigMouseClicked.connect(self.mouse_clicked)
+        layout.addWidget(self.plot_1d, 2)
+        layout.addWidget(self.plot_map, 3)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        layout.addWidget(self.info)
+
+    def show_spectra(self, spectra, f2, ref_ppm, n_f1, reference):
+        """spectra: n spectra x n F2; ref_ppm: reference peaks used (concatenated order)."""
+        self.spectra, self.reference, self.ref_ppm = spectra, reference, np.asarray(ref_ppm)
+        self.f2 = np.asarray(f2, dtype=float)
+        self.sort = np.argsort(self.f2)                    # image needs ascending ppm
+        n_spectra = spectra.shape[0]
+        self.step = float(abs(self.f2[1] - self.f2[0]))
+        self.window = n_f1 * self.step                     # width of one F1 trace (ppm)
+
+        self.plot_1d.clear()
+        self.curves = {}
+        for s in range(n_spectra):
+            if s != reference:
+                self.curves[s] = self.plot_1d.plot(
+                    self.f2, spectra[s],
+                    pen=pg.mkPen(pg.intColor(s, hues=max(n_spectra, 7)), width=1))
+        self.curves[reference] = self.plot_1d.plot(self.f2, spectra[reference],
+                                                   pen=pg.mkPen(**REFERENCE_PEN))
+        self.plot_1d.setAutoVisible(y=True)
+        self.plot_1d.enableAutoRange(axis="y")
+
+        top = float(np.percentile(spectra, 99.5))
+        self.levels = (0.0, top if top > 0 else 1.0)
+        self.image.setImage(spectra[:, self.sort].T, levels=self.levels)
+        lo, hi = float(self.f2.min()), float(self.f2.max())
+        self.image.setRect(QRectF(lo - self.step / 2, 0.5, hi - lo + self.step, n_spectra))
+        self.selected = None
+        self.row_mark.hide()
+
+        # zoom to the region with reference peaks
+        margin = self.window
+        self.plot_1d.setXRange(float(self.ref_ppm.min()) - margin,
+                               float(self.ref_ppm.max()) + margin, padding=0)
+        self.plot_map.setYRange(0.5, n_spectra + 0.5, padding=0)
+        self.info.setText(f"{n_spectra} spectra x {len(self.ref_ppm)} reference peaks: each F1 "
+                          "trace centred on its reference peak and summed  |  reference: spectrum "
+                          f"{reference + 1} (dashed blue)  |  colour: 0 (blue) to the 99.5 "
+                          "percentile (red)  |  click the bitmap to select the cell in the table")
+
+    def update_row(self, s, row):
+        self.spectra[s] = row
+        self.curves[s].setData(self.f2, row)
+        self.image.setImage(self.spectra[:, self.sort].T, levels=self.levels, autoLevels=False)
+
+    def select(self, s=None, position=None):
+        if (self.selected is not None and self.selected != self.reference
+                and self.selected in self.curves):
+            self.curves[self.selected].setPen(
+                pg.mkPen(pg.intColor(self.selected, hues=max(len(self.spectra), 7)), width=1))
+            self.curves[self.selected].setZValue(0)
+        self.selected = s
+        if s is not None:
+            if s != self.reference:
+                self.curves[s].setPen(pg.mkPen("k", width=2.5))
+                self.curves[s].setZValue(10)
+            lo, hi = float(self.f2.min()), float(self.f2.max())
+            self.row_mark.setRect(QRectF(lo - self.step / 2, s + 0.5, hi - lo + self.step, 1))
+            self.row_mark.show()
+        if position is not None:
+            centre = float(self.ref_ppm[position])
+            self.plot_1d.setXRange(centre - self.window, centre + self.window, padding=0)
+
+    def mouse_clicked(self, ev):
+        if self.spectra is None or self.on_click is None:
+            return
+        vb = self.plot_map.getPlotItem().getViewBox()
+        if not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        point = vb.mapSceneToView(ev.scenePos())
+        s = int(round(point.y())) - 1
+        if 0 <= s < self.spectra.shape[0] and len(self.ref_ppm):
+            position = int(np.argmin(np.abs(self.ref_ppm - point.x())))   # closest reference peak
+            self.on_click(s, position)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -952,6 +1106,7 @@ class MainWindow(QMainWindow):
 
         # F1 traces view (after Compare traces): concatenated traces + assignment table
         self.concat_view = ConcatenatedView(on_click=self.bitmap_clicked)
+        self.rebuilt_view = RebuiltView(on_click=self.bitmap_clicked)
         assign_panel = QWidget()
         assign_layout = QVBoxLayout(assign_panel)
         assign_layout.setContentsMargins(0, 0, 0, 0)
@@ -978,10 +1133,11 @@ class MainWindow(QMainWindow):
             lambda pos: self.delete_menu(self.assign_table, pos, from_assign=True, header=True))
         assign_layout.addWidget(self.assign_table, 1)
 
-        self.left_stack = QStackedWidget()               # 0: p-JRES + 2D JRES, 1: F1 traces
+        self.left_stack = QStackedWidget()   # 0: p-JRES + 2D JRES, 1: F1 traces, 2: 1D rebuilt
         self.left_stack.addWidget(plots)
         self.left_stack.addWidget(self.concat_view)
-        self.right_stack = QStackedWidget()              # 0: F1 trace + peak table, 1: assignments
+        self.left_stack.addWidget(self.rebuilt_view)
+        self.right_stack = QStackedWidget()  # 0: F1 trace + peak table, 1: assignments (1 and 2)
         self.right_stack.addWidget(self.side)
         self.right_stack.addWidget(assign_panel)
         self.right_stack.hide()
@@ -1072,15 +1228,21 @@ class MainWindow(QMainWindow):
         row_4.addWidget(self.bold_label("Display:"))
         self.display_pjres = QRadioButton("p-JRES")
         self.display_traces = QRadioButton("F1 traces")
+        self.display_rebuilt = QRadioButton("1D rebuilt")
+        self.display_rebuilt.setToolTip("Every F1 trace centred on its reference peak and summed: "
+                                        "aligned 1H spectra\n(1D and bitmap), with the assignment "
+                                        "table (after Compare traces)")
         self.display_pjres.setToolTip("p-JRES projections and 2D JRES, with the peak table")
         self.display_traces.setToolTip("Concatenated F1 traces (1D and bitmap) and the assignment "
                                        "table (after Compare traces)")
         self.display_group = QButtonGroup(self)
-        for i, button in enumerate((self.display_pjres, self.display_traces)):
+        for i, button in enumerate((self.display_pjres, self.display_traces,
+                                    self.display_rebuilt)):
             self.display_group.addButton(button, i)
             row_4.addWidget(button)
         self.display_pjres.setChecked(True)
         self.display_traces.setEnabled(False)
+        self.display_rebuilt.setEnabled(False)
         self.display_group.idClicked.connect(self.set_display)
         row_4.addStretch(1)
         controls.addWidget(view_box, 3)
@@ -1141,6 +1303,16 @@ class MainWindow(QMainWindow):
             "in F2), a peak is used only once. Shows the F1 traces view.")
         self.compare_button.clicked.connect(self.run_comparison)
         comp_row_1.addWidget(self.compare_button)
+        comp_row_2 = QHBoxLayout()
+        comp_layout.addLayout(comp_row_2)
+        self.export_button = QPushButton("Export")
+        self.export_button.setToolTip(
+            "Save the 1D rebuilt spectra and the concatenated F1 traces as tab-separated .csv\n"
+            "(first column x, one column per spectrum): open them in the STOCSY 1D app.")
+        self.export_button.clicked.connect(self.export_data)
+        self.export_button.setEnabled(False)
+        comp_row_2.addWidget(self.export_button)
+        comp_row_2.addStretch(1)
         comp_layout.addStretch(1)
         controls.addWidget(comp_box, 2)
         controls.addStretch(1)
@@ -1249,6 +1421,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "comparison", None) is not None:
             self.comparison = None
             self.display_traces.setEnabled(False)
+            self.display_rebuilt.setEnabled(False)
+            self.export_button.setEnabled(False)
             self.set_display(0)
             self.assign_table.setRowCount(0)
             self.assign_table.setColumnCount(0)
@@ -1256,16 +1430,17 @@ class MainWindow(QMainWindow):
                                          "press Compare traces again")
 
     def set_display(self, index):
-        """0 = p-JRES + 2D JRES (+ peak table), 1 = F1 traces (+ assignment table)."""
-        if index == 1 and self.comparison is None:
+        """0 = p-JRES + 2D JRES (+ peak table), 1 = F1 traces, 2 = 1D rebuilt (+ assignment
+        table for both)."""
+        if index > 0 and self.comparison is None:
             index = 0
         self.display_group.button(index).setChecked(True)
         self.left_stack.setCurrentIndex(index)
-        self.right_stack.setCurrentIndex(index)
-        if index == 1 and self.right_stack.isHidden():
+        self.right_stack.setCurrentIndex(min(index, 1))
+        if index > 0 and self.right_stack.isHidden():
             self.right_stack.show()
         if not self.right_stack.isHidden():          # assignment table twice as wide
-            width = ASSIGN_TABLE_WIDTH if index == 1 else 400
+            width = ASSIGN_TABLE_WIDTH if index > 0 else 400
             total = sum(self.splitter.sizes())
             self.splitter.setSizes([max(total - width, 300), width])
 
@@ -1295,6 +1470,8 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         self.display_traces.setEnabled(True)
+        self.display_rebuilt.setEnabled(True)
+        self.export_button.setEnabled(True)
         self.set_display(1)
         self.statusBar().showMessage("Trace comparison done  |  " + self.status_counts_text())
 
@@ -1303,13 +1480,19 @@ class MainWindow(QMainWindow):
         ref_ppm = self.data["f2"][self.comparison["ref_peaks"]]
         self.concat_order = [k for k in self.table_order if not self.comparison["deleted"][k]]
         if not self.concat_order:
-            self.concat_view.plot_1d.clear()
-            self.concat_view.image.clear()
+            for view in (self.concat_view, self.rebuilt_view):
+                view.plot_1d.clear()
+                view.image.clear()
+            self.concat_traces = self.rebuilt = None
             return
         self.concat_traces = concatenated_traces(self.data, self.comparison["assigned"],
                                                  self.concat_order)
         self.concat_view.show_traces(self.concat_traces, ref_ppm[self.concat_order],
                                      len(self.data["f1"]), self.reference)
+        self.rebuilt = rebuilt_spectra(self.data, self.comparison["assigned"],
+                                       self.comparison["ref_peaks"], self.concat_order)
+        self.rebuilt_view.show_spectra(self.rebuilt, self.data["f2"], ref_ppm[self.concat_order],
+                                       len(self.data["f1"]), self.reference)
 
     def status_counts_text(self):
         status = self.comparison["status"]
@@ -1407,7 +1590,8 @@ class MainWindow(QMainWindow):
         self.mark_assign_cell(row, col)
         k = self.table_order[row]
         position = self.concat_order.index(k) if k in self.concat_order else None
-        self.concat_view.select(self.assign_columns()[col], position)
+        for view in (self.concat_view, self.rebuilt_view):
+            view.select(self.assign_columns()[col], position)
 
     def mark_assign_cell(self, row, col):
         """Black frame on the selected spectrum (column), reference peak (row) and cell; their
@@ -1435,7 +1619,8 @@ class MainWindow(QMainWindow):
         self.assign_table.setCurrentCell(row, col)
         self.assign_table.scrollToItem(self.assign_table.item(row, col))
         self.mark_assign_cell(row, col)
-        self.concat_view.select(s, None)
+        for view in (self.concat_view, self.rebuilt_view):
+            view.select(s, None)
 
     def assign_cell_double_clicked(self, row, col):
         """Double click: choose another peak of that spectrum for that reference peak."""
@@ -1486,7 +1671,49 @@ class MainWindow(QMainWindow):
                 self.data["f2"][self.comparison["assigned"][s, k]])
         self.concat_view.update_row(s)
         self.concat_view.select(s, None)
+        self.rebuilt_view.update_row(s, rebuilt_row(
+            self.data["raw"][:, :, s], self.data["f1"], self.data["f2"],
+            self.comparison["assigned"][s], self.comparison["ref_peaks"], self.concat_order))
+        self.rebuilt_view.select(s, None)
         self.update_assign_legend()
+
+    # ---------------- EXPORT (Exportdata_Callback) ----------------
+    def export_data(self):
+        """1D rebuilt and concatenated F1 traces as tab-separated .csv for the STOCSY 1D app."""
+        if self.comparison is None or self.rebuilt is None:
+            QMessageBox.warning(self, "Export", "Run Compare traces first")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export 1D rebuilt (STOCSY 1D format)",
+                                              "MAPA_1D_rebuilt.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        folder, name = os.path.split(path)
+        base = name[:-4]
+        base = base[:-len("_1D_rebuilt")] if base.endswith("_1D_rebuilt") else base
+        traces_path = os.path.join(folder, base + "_F1_traces_concatenated.csv")
+
+        f2 = self.data["f2"]
+        order = np.argsort(f2)[::-1]                    # high ppm first, as a MestReNova export
+        # concatenated x (MATLAB vector_f1): resolution_f1 * (1 ... n points), written from the
+        # high value down so STOCSY 1D (inverted axis) shows the traces in the MAPA order
+        n_points = self.concat_traces.shape[1]
+        res_f1 = abs(float(self.data["f1"][1] - self.data["f1"][0]))
+        linear_f1 = res_f1 * np.arange(n_points, 0, -1)
+        try:
+            write_stocsy_csv(path, f2[order], self.rebuilt[:, order], "ppm")
+            write_stocsy_csv(traces_path, linear_f1, self.concat_traces, "linear_f1")
+        except OSError as error:
+            QMessageBox.critical(self, "Export", f"Could not write the files:\n{error}")
+            return
+        ref_ppm = ", ".join(f"{p:.3f}" for p in f2[self.comparison["ref_peaks"][self.concat_order]])
+        self.statusBar().showMessage(f"Exported: {name} and {os.path.basename(traces_path)}")
+        QMessageBox.information(
+            self, "Export",
+            f"Saved (open them in STOCSY 1D):\n\n{path}\n{traces_path}\n\n"
+            f"{self.rebuilt.shape[0]} spectra, {len(self.concat_order)} reference peaks:\n"
+            f"{ref_ppm}")
 
     # ---------------- DELETE A REFERENCE PEAK (whole row) ----------------
     def delete_menu(self, table, pos, from_assign, header=False):
